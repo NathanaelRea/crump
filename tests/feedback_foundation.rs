@@ -480,6 +480,78 @@ fn explicit_conversion_lets_envelopes_drive_audio_rate_pitch() {
     assert!(late <= 8, "late crossings {late}");
 }
 
+const HERTZ_SWEEP: &str = "    node sweep envelope attack 0ms decay 60ms sustain 0 release 0ms
+    node sweep-audio to_audio
+    node span math operation scale amount 38
+    node floor math operation offset amount 2
+    node hz-values math operation scale amount 50
+    node hz to_hertz
+    node sine analog_oscillator waveform sine glide 0ms drift 0st level $level
+    node out output
+    bus gate note.gate -> sweep.gate
+    bus convert sweep.control -> sweep-audio.control
+    bus span sweep-audio.audio -> span.a
+    bus floor span.audio -> floor.a
+    bus values floor.audio -> hz-values.a
+    bus hertz hz-values.audio -> hz.audio
+    bus pitch hz.pitch -> sine.pitch
+    bus output sine.audio -> out.audio";
+
+#[test]
+fn envelope_sweeps_graph_oscillator_pitch_in_hertz() {
+    let bundle = probe(HERTZ_SWEEP);
+    let compiled = compile(&bundle);
+    let resources = &compiled.mix_graph_inspection().resources;
+    // Eight one-unit nodes in each primary voice and its preallocated steal tail.
+    assert_eq!(
+        resources.graph_node_instances,
+        8 * 2 * resources.graph_voices
+    );
+    let output = render(&compiled, 4_800, 64);
+    assert_eq!(output, render(&compiled, 4_800, 127));
+
+    // The envelope is 1 on the gate frame and decays over the next 2,880 frames.
+    // Sum the linear frequency ramp up to this frame, then the steady 100 Hz tail.
+    for (frame, [left, right]) in output.into_iter().enumerate() {
+        let ramp = frame.min(2880) as f64;
+        let steady = frame.saturating_sub(2880) as f64;
+        let cycles = (2000.0 * ramp - (1900.0 / 2880.0) * ramp * (ramp - 1.0) / 2.0
+            + 100.0 * steady)
+            / 48_000.0;
+        let expected = (2.0 * PI * cycles).sin() * 0.5 * std::f64::consts::FRAC_1_SQRT_2;
+        for sample in [left, right] {
+            assert!(
+                (f64::from(sample) - expected).abs() < 2.0e-6,
+                "frame {frame}: {sample} != {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn to_hertz_requires_mono_audio_and_does_not_break_feedback() {
+    let missing = probe(&HERTZ_SWEEP.replace("    bus hertz hz-values.audio -> hz.audio\n", ""));
+    assert!(codes(&missing).iter().any(|(code, _)| code == "CRV047"));
+    let stereo =
+        probe(&HERTZ_SWEEP.replace("hz-values.audio -> hz.audio", "sine.audio -> hz.audio"));
+    assert!(codes(&stereo).iter().any(|(code, _)| code == "CRV044"));
+
+    let cycle = HERTZ_SWEEP
+        .replace(
+            "    node out output",
+            "    node mono stereo_to_mono\n    node out output",
+        )
+        .replace(
+            "    bus hertz hz-values.audio -> hz.audio",
+            "    bus mono sine.audio -> mono.audio\n    bus hertz mono.audio -> hz.audio",
+        );
+    assert!(
+        codes(&probe(&cycle))
+            .iter()
+            .any(|(code, _)| code == "CRV048")
+    );
+}
+
 #[test]
 fn primitive_port_and_setting_contracts_fail_closed() {
     let out = "    node stereo mono_to_stereo

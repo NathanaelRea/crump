@@ -465,6 +465,7 @@ Graph Nodes:
 | `shaper` | mono `audio` | mono `audio` | `curve`, `drive`, `bias`, `asymmetry`, table `point` directives |
 | `to_audio` | Control `control` | mono `audio` | — |
 | `to_control` | mono `audio` | bipolar `control` | — |
+| `to_hertz` | mono `audio` | Hertz Control `pitch` | — |
 | `dc_block` | mono `audio` | mono `audio` | `cutoff` |
 | `linear_phase_lowpass` | mono `audio` | mono `audio` | `amount` |
 | `biquad` | mono `audio`, optional `key` | mono `audio` | `mode`, `frequency`, `q`, `gain`, `key_track`, `key_reference` |
@@ -524,6 +525,44 @@ A graph `lfo` supports sine, triangle, saw, square, sample-and-hold, or a bounde
 `unison` owns 1–8 deterministic subvoices, equal-power stereo placement, bounded semitone spread/drift, power normalization, optional envelope gain and velocity response, and bounded Control-port pitch movement. `width 0` collapses placement to a mono-compatible center. Oscillator `glide` is a deterministic note-to-note exponential frequency slew in seconds. Unison subvoice work and the preallocated short graph-voice replacement tail are included in runtime admission. For tempo-synchronized global or per-voice movement, bind these scalar settings to Parameters and use authored Modulation routes rather than inventing callback state. The curated readable modules and their frozen abstract CPU/memory costs are documented in [Expressive native Instrument Modules](expressive-instruments.md).
 
 `exciter` and `modal_bank` compose finite contact gestures and profile-driven resonant bodies. Their numerical data may live in separate imported `crump-profile 1` sources or embedded in `crump-module 2` Instrument Modules; Instrument Module export includes required profiles. Profiles share one Project-wide namespace: multiple imported sources declaring the same profile ID with semantically identical parsed bodies deduplicate deterministically (keeping the first in import order), while differing bodies or same-file duplicates fail with `CRV210` naming both locations. Physical controls latch on note onset. Acoustic graphs and graphs with one-shot sample sources have a 30-second release ceiling with a terminal 50 ms fade; gated graph release limits are unchanged. See [Native acoustic models](native-acoustics.md) for the complete profile grammar, physical domains, admission and tail contracts.
+
+### Audio-rate pitch
+
+In source version 2, `to_hertz` interprets each mono `audio` sample as a frequency in Hz and emits it on the Hertz Control port `pitch`. It maps NaN and both infinities to 0 Hz and clamps finite values to `0…0.45 × sample rate` (0…21,600 Hz at 48 kHz). The converter has no settings, state, or latency and costs one work unit per frame. Its output can feed a Hertz `pitch` or `key` input. It participates in same-frame ordering, so a cycle through it still requires a `delay_line`.
+
+`oscillator`, `unison`, `analog_oscillator`, and `wavetable` read pitch and advance phase every frame. The default `glide 0ms` follows each sample immediately. Positive glide smooths the frequency in log space. Oscillator tuning, modulation, and the 1 Hz minimum and 45%-of-sample-rate maximum still apply. Changes to `pitch` preserve phase. The analog and wavetable `sync` ports can deliberately reset it.
+
+This voice graph plays a sine sweep from 2,000 Hz to 100 Hz over 60 ms. The three `math` Nodes compute `(38 × envelope + 2) × 50` within the individual `amount` limits.
+
+```crump
+instrument sweep "Sweep" graph {
+  polyphony 1
+  parameter level "Level" ratio 0 1 0.5 0.5
+  faceplate {
+    control level "Level" "Output level" maps level
+  }
+  graph voice 8 {
+    node sweep envelope attack 0ms decay 60ms sustain 0 release 0ms
+    node sweep-audio to_audio
+    node span math operation scale amount 38
+    node floor math operation offset amount 2
+    node hz-values math operation scale amount 50
+    node hz to_hertz
+    node sine analog_oscillator waveform sine glide 0ms drift 0st level $level
+    node out output
+    bus gate note.gate -> sweep.gate
+    bus convert sweep.control -> sweep-audio.control
+    bus span sweep-audio.audio -> span.a
+    bus floor span.audio -> floor.a
+    bus values floor.audio -> hz-values.a
+    bus hertz hz-values.audio -> hz.audio
+    bus pitch hz.pitch -> sine.pitch
+    bus output sine.audio -> out.audio
+  }
+}
+```
+
+`sample_source` and `multisample` update playback speed every frame, with zone selection latched at note start for `multisample`. `spectral` applies pitch to resynthesis every frame. `granular` captures pitch when each grain spawns, and `modal_bank` captures it at the rising edge of its gate. In pitch mode, `delay_line` reads pitch every frame to set the next output, using its interpolation's minimum delay at 0 Hz. `lowpass` / `filter`, `stereo_filter`, `biquad`, and `biquad_chain` read `key` every frame for enabled key tracking. `stereo_filter` applies its standard 1 ms cutoff smoothing.
 
 ### Feedback loops
 

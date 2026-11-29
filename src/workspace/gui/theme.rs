@@ -172,7 +172,8 @@ pub(super) const fn node_color(kind: NodeKind) -> Color32 {
         | NodeKind::Math
         | NodeKind::StereoMath
         | NodeKind::ToAudio
-        | NodeKind::ToControl => Color32::from_rgb(86, 182, 139),
+        | NodeKind::ToControl
+        | NodeKind::ToHertz => Color32::from_rgb(86, 182, 139),
     }
 }
 
@@ -212,6 +213,7 @@ pub(super) const fn node_kind_label(kind: NodeKind) -> &'static str {
         NodeKind::Shaper => "Shaper",
         NodeKind::ToAudio => "To Audio",
         NodeKind::ToControl => "To Control",
+        NodeKind::ToHertz => "To Hertz",
         NodeKind::DcBlock => "DC Block",
         NodeKind::LinearPhaseLowpass => "LP Lowpass",
         NodeKind::Biquad => "Biquad",

@@ -947,6 +947,16 @@ impl NodeKind {
                 };
                 &DEFINITION
             }
+            NodeKind::ToHertz => {
+                const DEFINITION: NodeDefinition = NodeDefinition {
+                    name: "to_hertz",
+                    inputs: &[required("audio", AudioMono)],
+                    outputs: &[output("pitch", Hertz)],
+                    settings: &[],
+                    ..NodeDefinition::PLAIN
+                };
+                &DEFINITION
+            }
             NodeKind::DcBlock => {
                 const DEFINITION: NodeDefinition = NodeDefinition {
                     name: "dc_block",
@@ -1041,7 +1051,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    pub(crate) const ALL: [NodeKind; 39] = [
+    pub(crate) const ALL: [NodeKind; 40] = [
         NodeKind::Exciter,
         NodeKind::ModalBank,
         NodeKind::Oscillator,
@@ -1075,6 +1085,7 @@ pub(crate) mod tests {
         NodeKind::Shaper,
         NodeKind::ToAudio,
         NodeKind::ToControl,
+        NodeKind::ToHertz,
         NodeKind::DcBlock,
         NodeKind::LinearPhaseLowpass,
         NodeKind::Biquad,

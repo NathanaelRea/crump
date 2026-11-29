@@ -2728,6 +2728,8 @@ pub enum NodeKind {
     BiquadChain,
     /// Fixed frequency, the note-independent counterpart of `note.pitch`.
     Constant,
+    /// Explicit mono Audio-to-Hertz conversion.
+    ToHertz,
 }
 
 impl NodeKind {
@@ -2786,6 +2788,7 @@ impl FromStr for NodeKind {
             "shaper" => Ok(Self::Shaper),
             "to_audio" => Ok(Self::ToAudio),
             "to_control" => Ok(Self::ToControl),
+            "to_hertz" => Ok(Self::ToHertz),
             "dc_block" => Ok(Self::DcBlock),
             "linear_phase_lowpass" => Ok(Self::LinearPhaseLowpass),
             "biquad" => Ok(Self::Biquad),
