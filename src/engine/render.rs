@@ -22,7 +22,10 @@ use crate::{
 
 use super::{
     AdmissionProfile, CompiledProject, EngineError, FinalizedAudioAnalysis, OfflineThreads,
-    analysis::{ACTIVE_RMS_METHOD, ANALYSIS_SCHEMA, analyze_finalized_wav},
+    analysis::{
+        ACTIVE_RMS_METHOD, ANALYSIS_SCHEMA, LEGACY_ANALYSIS_SCHEMA, analyze_finalized_wav,
+        analyze_finalized_wav_with_schema, finalized_analysis_matches,
+    },
     executable,
     mix_graph::{ChannelRole, MAX_MIX_CHANNELS},
 };
@@ -32,7 +35,8 @@ const WAV_FILE: &str = "master.wav";
 const MASTER_SPOOL_FILE: &str = ".master-spool.raw";
 const MANIFEST_FILE: &str = "manifest.json";
 const MAX_RENDER_STEMS: usize = MAX_MIX_CHANNELS * 2;
-const MAX_RENDER_MANIFEST_BYTES: u64 = 1 << 20;
+// Allow two 256-point series per artifact, including all 192 supported stems.
+const MAX_RENDER_MANIFEST_BYTES: u64 = 5 << 20;
 const STEMS_PER_SPOOL: usize = 16;
 const RENDER_BLOCK_FRAMES: usize = 1_024;
 const WRAP_CHUNK_FRAMES: usize = RENDER_BLOCK_FRAMES * 8;
@@ -1248,6 +1252,7 @@ fn validate_existing_render_bundle(destination: &Path) -> Result<(), EngineError
             || stem.channel_layout != "stereo"
             || stem.sample_format != manifest.sample_format
             || stem.frame_count != manifest.frame_count
+            || stem.analysis.schema_version != manifest.analysis.schema_version
             || !manifest_analysis_is_consistent(&stem.analysis, stem.frame_count)
         {
             return Err(invalid_render_bundle(
@@ -1350,7 +1355,8 @@ fn validate_existing_wav(
                 .unwrap_or("<unknown>")
         )));
     }
-    let actual_analysis = analyze_finalized_wav(path)?;
+    let actual_analysis =
+        analyze_finalized_wav_with_schema(path, expected_analysis.schema_version)?;
     if !finalized_analysis_matches(expected_analysis, &actual_analysis) {
         return Err(invalid_render_bundle(format!(
             "existing render WAV `{}` analysis does not describe its exact bytes",
@@ -1362,56 +1368,11 @@ fn validate_existing_wav(
     Ok(())
 }
 
-fn finalized_analysis_matches(
-    expected: &FinalizedAudioAnalysis,
-    actual: &FinalizedAudioAnalysis,
-) -> bool {
-    expected.schema_version == actual.schema_version
-        && expected.analyzed_frames == actual.analyzed_frames
-        && close_analysis_value(expected.sample_peak, actual.sample_peak)
-        && close_optional_analysis_value(expected.sample_peak_dbfs, actual.sample_peak_dbfs)
-        && close_analysis_value(expected.true_peak, actual.true_peak)
-        && close_optional_analysis_value(expected.true_peak_dbtp, actual.true_peak_dbtp)
-        && expected.true_peak_oversampling_factor == actual.true_peak_oversampling_factor
-        && expected.true_peak_kernel == actual.true_peak_kernel
-        && expected.loudness_method == actual.loudness_method
-        && close_optional_analysis_value(expected.integrated_lufs, actual.integrated_lufs)
-        && close_optional_analysis_value(
-            expected.maximum_short_term_lufs,
-            actual.maximum_short_term_lufs,
-        )
-        && close_optional_analysis_value(expected.loudness_range_lu, actual.loudness_range_lu)
-        && close_optional_analysis_value(expected.rms_dbfs, actual.rms_dbfs)
-        && close_optional_analysis_value(expected.active_rms_dbfs, actual.active_rms_dbfs)
-        && close_analysis_value(expected.active_rms_gate_dbfs, actual.active_rms_gate_dbfs)
-        && expected.active_rms_method == actual.active_rms_method
-        && expected
-            .dc_offset
-            .into_iter()
-            .zip(actual.dc_offset)
-            .all(|(expected, actual)| close_analysis_value(expected, actual))
-        && expected.clipped_sample_count == actual.clipped_sample_count
-        && expected.clipped_frame_count == actual.clipped_frame_count
-        && expected.non_finite_sample_count == actual.non_finite_sample_count
-        && expected.first_non_finite_frame == actual.first_non_finite_frame
-}
-
-fn close_optional_analysis_value(expected: Option<f64>, actual: Option<f64>) -> bool {
-    match (expected, actual) {
-        (Some(expected), Some(actual)) => close_analysis_value(expected, actual),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-fn close_analysis_value(expected: f64, actual: f64) -> bool {
-    let scale = expected.abs().max(actual.abs()).max(1.0);
-    (expected - actual).abs() <= f64::EPSILON * 16.0 * scale
-}
-
 fn manifest_analysis_is_consistent(analysis: &FinalizedAudioAnalysis, frame_count: u64) -> bool {
-    analysis.schema_version == ANALYSIS_SCHEMA
-        && analysis.analyzed_frames == frame_count
+    matches!(
+        (analysis.schema_version, &analysis.sound),
+        (ANALYSIS_SCHEMA, Some(_)) | (LEGACY_ANALYSIS_SCHEMA, None)
+    ) && analysis.analyzed_frames == frame_count
         && analysis.sample_peak.is_finite()
         && analysis.sample_peak >= 0.0
         && analysis.true_peak.is_finite()
@@ -1673,13 +1634,24 @@ project "Maximum Stems" {
         assert_eq!(fs::read(&first.wav).unwrap(), first_wav);
         assert_eq!(fs::read(&first.manifest_path).unwrap(), first_manifest);
 
+        // A bundle made before sound measurements can still be verified and replaced.
+        let mut legacy_manifest = first.manifest;
+        legacy_manifest.analysis.schema_version = LEGACY_ANALYSIS_SCHEMA;
+        legacy_manifest.analysis.sound = None;
+        fs::write(
+            &first.manifest_path,
+            serde_json::to_vec_pretty(&legacy_manifest).unwrap(),
+        )
+        .unwrap();
+
         fs::write(&source_path, source.replacen("C4", "D4", 1)).unwrap();
         let changed = load_project(directory.path()).unwrap();
         let replaced = render_project(&changed, &RenderOptions::new(&output)).unwrap();
         assert_ne!(
             replaced.manifest.project_revision,
-            first.manifest.project_revision
+            legacy_manifest.project_revision
         );
+        assert_eq!(replaced.manifest.analysis.schema_version, ANALYSIS_SCHEMA);
         assert_ne!(fs::read(replaced.wav).unwrap(), first_wav);
         assert!(
             fs::read_dir(directory.path())
@@ -2212,7 +2184,8 @@ project "Stem Alignment" {
         let manifest_bytes = fs::read(&repeated.manifest_path).expect("manifest bytes");
         let mut tampered_manifest: serde_json::Value =
             serde_json::from_slice(&manifest_bytes).expect("manifest JSON");
-        tampered_manifest["stems"][0]["analysis"]["dc_offset"][0] = serde_json::json!(0.125);
+        tampered_manifest["stems"][0]["analysis"]["sound"]["pitch"]["f0_series_hz"][0] =
+            serde_json::json!(40.0);
         let tampered_manifest =
             serde_json::to_vec_pretty(&tampered_manifest).expect("tampered manifest JSON");
         fs::write(&repeated.manifest_path, &tampered_manifest).expect("tamper analysis");

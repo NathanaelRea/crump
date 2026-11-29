@@ -2723,7 +2723,7 @@ fn render_wrap_tail_policy_and_cli_override_match_manifest_contract() {
         plan_append["data"]["render_range"]["end_frame_exclusive"]
     );
 
-    // Actual wrap render produces schema_version 3 manifest with active_rms_dbfs on master & stem.
+    // Master and stem expose the same finalized-analysis schema inside the render manifest.
     let rendered = response(&invoke(
         &root,
         &[
@@ -2741,15 +2741,26 @@ fn render_wrap_tail_policy_and_cli_override_match_manifest_contract() {
     assert_eq!(manifest["frame_count"], manifest["arrangement_frames"]);
     assert!(manifest["pre_wrap_peak"].is_number());
     assert!(manifest["wrap_peak_exceeded"].is_boolean());
-    assert_eq!(manifest["analysis"]["schema_version"], 3);
-    assert!(manifest["analysis"]["rms_dbfs"].is_number());
-    assert!(manifest["analysis"]["active_rms_dbfs"].is_number());
-    assert_eq!(manifest["analysis"]["active_rms_gate_dbfs"], -60.0);
     assert_eq!(
         manifest["stems"][0]["frame_count"],
         manifest["arrangement_frames"]
     );
-    assert!(manifest["stems"][0]["analysis"]["active_rms_dbfs"].is_number());
+    for analysis in [&manifest["analysis"], &manifest["stems"][0]["analysis"]] {
+        assert_eq!(analysis["schema_version"], 4);
+        assert!(analysis["rms_dbfs"].is_number());
+        assert!(analysis["active_rms_dbfs"].is_number());
+        assert_eq!(analysis["active_rms_gate_dbfs"], -60.0);
+        let sound = &analysis["sound"];
+        assert_eq!(sound["mono_fold_method"], "crump-stereo-average-v1");
+        assert!(sound["series_hop_seconds"].as_f64().unwrap() >= 0.01);
+        assert!(sound["envelope"]["onset_seconds"].is_number());
+        assert!(sound["spectrum"]["centroid_mean_hz"].is_number());
+        assert!(sound["pitch"]["voiced_fraction"].is_number());
+        let centroid = sound["spectrum"]["centroid_series_hz"].as_array().unwrap();
+        let pitch = sound["pitch"]["f0_series_hz"].as_array().unwrap();
+        assert_eq!(centroid.len(), pitch.len());
+        assert!((1..=256).contains(&pitch.len()));
+    }
 }
 
 #[test]

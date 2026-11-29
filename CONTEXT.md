@@ -344,7 +344,7 @@ A non-negative duration in readable Project render settings for processing relea
 
 ### Finalized Audio Analysis
 
-A versioned set of delivery measurements derived by reopening the completed stereo float WAV rather than observing an in-memory bus. It contains analyzed frame count, sample peak, a named fixed-oversampling reconstructed-peak estimate, BS.1770/EBU-derived K-weighted gated integrated loudness, maximum three-second Short-term loudness at 100 ms steps, Loudness Range, per-channel DC offset, clipping counts, and non-finite count. Silence or insufficient measurement windows remain explicit missing values. The method and kernel identities disclose the exact product algorithm; they do not claim complete standards conformance, normalization, or a universal loudness target.
+A versioned set of delivery and sound measurements derived from the completed stereo float WAV. Delivery measurements cover frame count, sample and reconstructed peaks, integrated and short-term loudness, Loudness Range, whole-file and active RMS, per-channel DC offset, clipping counts, and non-finite count. Sound measurements describe the mono fold's envelope, frequency distribution, and estimated fundamental, with bounded spectral and pitch time series. Silence or insufficient measurement windows remain explicit missing values. Method and kernel identities identify the product algorithms for reproducibility.
 
 ### Qualification Report
 

@@ -67,7 +67,10 @@ use self::{
     spectral::CompiledSpectralLibrary,
 };
 
-pub use analysis::FinalizedAudioAnalysis;
+pub use analysis::{
+    EnvelopeAnalysis, FinalizedAudioAnalysis, FinalizedSoundAnalysis, PitchAnalysis,
+    SpectrumAnalysis,
+};
 pub use freeze::{FreezeJob, FreezeStandIn};
 pub(crate) use generated_audio::GeneratedAudioArtifact;
 pub use mix_graph::AdmissionProfile;
