@@ -632,6 +632,7 @@ enum NodeProgramKind {
     Shaper(Box<ShaperConfig>),
     ToAudio,
     ToControl,
+    ToHertz,
     DcBlock(DcBlockConfig),
     LinearPhaseLowpass(LinearPhaseLowpassConfig),
     Biquad(BiquadConfig),
@@ -1572,6 +1573,7 @@ impl NodeProgram {
             }
             NodeKind::ToAudio => NodeProgramKind::ToAudio,
             NodeKind::ToControl => NodeProgramKind::ToControl,
+            NodeKind::ToHertz => NodeProgramKind::ToHertz,
             NodeKind::DcBlock => NodeProgramKind::DcBlock(DcBlockConfig {
                 cutoff: number("cutoff", Unit::Hertz, 20.0)?,
             }),
@@ -1809,6 +1811,7 @@ impl NodeProgram {
                 | NodeProgramKind::Shaper(_)
                 | NodeProgramKind::ToAudio
                 | NodeProgramKind::ToControl
+                | NodeProgramKind::ToHertz
                 | NodeProgramKind::Mixer(_)
                 | NodeProgramKind::MonoToStereo
                 | NodeProgramKind::StereoToMono
@@ -2062,6 +2065,15 @@ impl NodeProgram {
                     0.0
                 })
             }
+            (NodeProgramKind::ToHertz, NodeStateKind::Stateless) => {
+                let hz = inputs.audio().mono();
+                Signal::Control(if hz.is_finite() {
+                    // Match the oscillator ceiling below Nyquist.
+                    hz.clamp(0.0, (sample_rate * 0.45) as f32)
+                } else {
+                    0.0
+                })
+            }
             (NodeProgramKind::DcBlock(config), NodeStateKind::DcBlock(state)) => {
                 Signal::Mono(config.process(state, inputs.audio().mono(), controls, sample_rate))
             }
@@ -2209,6 +2221,7 @@ impl NodeProgram {
             (NodeProgramKind::Noise(_), NodeProgramKind::Noise(_))
             | (NodeProgramKind::ToAudio, NodeProgramKind::ToAudio)
             | (NodeProgramKind::ToControl, NodeProgramKind::ToControl)
+            | (NodeProgramKind::ToHertz, NodeProgramKind::ToHertz)
             | (NodeProgramKind::DcBlock(_), NodeProgramKind::DcBlock(_))
             | (NodeProgramKind::Biquad(_), NodeProgramKind::Biquad(_))
             | (NodeProgramKind::OnePole(_), NodeProgramKind::OnePole(_))
@@ -2813,6 +2826,83 @@ mod tests {
             &[],
             48_000.0,
         )
+    }
+
+    #[test]
+    fn to_hertz_sanitizes_and_bounds_audio() {
+        for (input, expected) in [
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (-100.0, 0.0),
+            (0.0, 0.0),
+            (123.5, 123.5),
+            (21_600.0, 21_600.0),
+            (24_000.0, 21_600.0),
+            (f32::MAX, 21_600.0),
+        ] {
+            let output = process(
+                NodeProgram(NodeProgramKind::ToHertz),
+                inputs(
+                    Signal::Mono(input),
+                    Signal::None,
+                    Signal::None,
+                    Signal::None,
+                ),
+            );
+            let Signal::Control(hz) = output else {
+                panic!("expected Hertz Control, got {output:?}");
+            };
+            assert_eq!(hz, expected, "input {input}");
+        }
+    }
+
+    #[test]
+    fn to_hertz_drives_a_phase_integrated_sine_sweep() {
+        const SAMPLE_RATE: u32 = 48_000;
+        let converter = NodeProgram(NodeProgramKind::ToHertz);
+        let oscillator = NodeProgram(NodeProgramKind::Oscillator(OscillatorConfig {
+            waveform: OscillatorWaveform::Sine,
+            detune: Scalar::constant(0.0),
+            glide: Scalar::constant(0.0),
+            level: Scalar::constant(1.0),
+        }));
+        // This seed initializes the oscillator at one quarter of a cycle.
+        let mut state = oscillator.create_state(SAMPLE_RATE, 1 << 62, 0);
+        let ports = PortSources::resolve(&BTreeMap::from([(
+            "pitch".to_owned(),
+            vec![SignalSource::Node(0)],
+        )]));
+        let context = VoiceNodeContext {
+            song_frame: 0,
+            pitch_hz: 440.0,
+            gate: true,
+            velocity: 1.0,
+            voice_sum: [0.0, 0.0],
+        };
+        for frame in 0..=1901 {
+            let hz = (2000 - frame).max(100) as f32;
+            let pitch = process(
+                converter.clone(),
+                inputs(Signal::Mono(hz), Signal::None, Signal::None, Signal::None),
+            );
+            let sample = oscillator
+                .process(
+                    &mut state,
+                    NodeInputs::new(&ports, &[pitch], context),
+                    &[],
+                    f64::from(SAMPLE_RATE),
+                )
+                .mono();
+            // The oscillator reads phase before advancing it. Sum the preceding frequencies.
+            let n = f64::from(frame);
+            let cycles = 0.25 + (2000.0 * n - n * (n - 1.0) / 2.0) / f64::from(SAMPLE_RATE);
+            let expected = (2.0 * PI * cycles).sin();
+            assert!(
+                (f64::from(sample) - expected).abs() < 1.0e-7,
+                "frame {frame}: {sample} != {expected}"
+            );
+        }
     }
 
     #[test]
