@@ -89,7 +89,7 @@ A structured, source-backed workspace for manipulating a recognizable production
 
 ### Event Grid
 
-The shallow Production View for a Pattern's concrete note, drum, and control Events, shown in musical time and editable without source knowledge. Procedurally produced Events may be inspected there but are changed only through expression-aware operations; the grid never silently flattens them into stored Events.
+The shallow Production View for a Pattern's concrete Note, Chord, drum, and control Events, shown in musical time and editable without source knowledge. Procedurally produced Events may be inspected there but are changed only through expression-aware operations; the grid never silently flattens them into stored Events.
 
 ### Audition Phrase
 
@@ -160,6 +160,10 @@ Reusable, timeline-independent musical material expressed in relative time. A pa
 ### Pattern Variation
 
 A Pattern whose authoritative source retains an acyclic reference to another equal-span Pattern plus explicit rotation, transposition, velocity scaling, reversal, deterministic probability, and seed values instead of copied Events. Variations may chain. They are validated and materialized into immutable runtime Events before publication while inspection preserves lineage; reordering source Events cannot change probability identity. Inherited Parameter Locks follow the Variation's time transforms but are not removed by Event probability.
+
+### Arpeggio Pattern
+
+An equal-span derived Pattern that reads the source Pattern's held Notes and Chord tones at each step of a fixed grid. It declares the traversal mode, rate, gate ratio, octave count, and seed. Event generation is deterministic and runs before runtime publication. Arpeggio Patterns and Pattern Variations share acyclic lineage. Arpeggios inherit Parameter Locks at their source onsets.
 
 ### Groove Template
 
@@ -254,7 +258,11 @@ The authoritative declaration order of processor blocks within one Instrument, T
 
 ### Event
 
-A typed occurrence emitted by a pattern at an exact relative musical time. Events form an ordered multiset and carry a typed payload plus type-specific properties such as duration, velocity, or probability. An event onset lies within the pattern's half-open span, but its duration may cross the span and overlap a later loop iteration. Notes in a chord are simultaneous note events, rests are gaps without events, one-shot triggers may be instantaneous, and note-like events have positive duration. Simultaneous events use a deterministic tie-break order without making source order musically significant unless their consumer explicitly requires ordering.
+A typed occurrence emitted by a pattern at an exact relative musical time. Events form an ordered multiset and carry a typed payload plus type-specific properties such as duration, velocity, or probability. An event onset lies within the pattern's half-open span, but its duration may cross the span and overlap a later loop iteration. A Chord Event produces simultaneous Notes, rests are gaps without Events, one-shot triggers may be instantaneous, and note-like events have positive duration. Simultaneous events use a deterministic tie-break order without making source order musically significant unless their consumer explicitly requires ordering.
+
+### Chord Event
+
+A single concrete Pattern Event that states an onset, root, fixed quality, duration, velocity, and optional inversion. Compilation expands it to simultaneous Notes with independent semantic identities derived from the Chord Event and their interval indices. A checked edit to a shared value changes the whole Chord Event, preserving its authored form.
 
 ### Procedural Automation
 

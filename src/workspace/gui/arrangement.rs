@@ -514,7 +514,7 @@ fn lanes(ui: &mut Ui, cx: &mut Cx<'_>, project: &Project) {
     grid(&timed, &geometry, rect, app, project);
     for (index, track) in tracks.iter().enumerate() {
         let color = theme::track_color(index);
-        let drew_midi = clips(&timed, &geometry, index, track, project, color);
+        let drew_midi = clips(&timed, &geometry, index, track, cx, project, color);
         if !drew_midi
             && let Some(lane) = projection
                 .lanes
@@ -968,6 +968,7 @@ fn clips(
     geometry: &Geometry,
     index: usize,
     track: &Track,
+    cx: &mut Cx<'_>,
     project: &Project,
     color: Color32,
 ) -> bool {
@@ -1016,21 +1017,10 @@ fn clips(
             && content_rect.width() >= 6.0
             && let Some(pattern) = project.song.patterns.iter().find(|p| p.id == clip.pattern)
         {
-            // Pattern Variations carry lineage rather than Events; preview what they will play.
-            let materialized;
-            let pattern = if pattern.variation.is_some() {
-                materialized = crate::model::Pattern {
-                    events: crate::engine::schedule::materialized_pattern_events(
-                        project,
-                        &pattern.id,
-                    )
-                    .unwrap_or_default(),
-                    ..pattern.clone()
-                };
-                &materialized
-            } else {
-                pattern
-            };
+            let preview = pattern
+                .source_pattern()
+                .and_then(|_| cx.state.pattern_preview(cx.app, &pattern.id));
+            let pattern = preview.as_deref().unwrap_or(pattern);
             if !pattern.events.is_empty() {
                 paint_clip_midi_preview(painter, geometry, content_rect, clip, pattern, color);
                 drew_any_midi = true;
@@ -1167,11 +1157,9 @@ fn paint_clip_midi_preview(
     // Determine melodic pitch range if pattern has notes
     let mut min_pitch = 127u8;
     let mut max_pitch = 0u8;
-    for ev in &pattern.events {
-        if let PatternEvent::Note { pitch, .. } = ev {
-            min_pitch = min_pitch.min(*pitch);
-            max_pitch = max_pitch.max(*pitch);
-        }
+    for pitch in pattern.events.iter().flat_map(PatternEvent::note_pitches) {
+        min_pitch = min_pitch.min(pitch);
+        max_pitch = max_pitch.max(pitch);
     }
     let pitch_span = (max_pitch.saturating_sub(min_pitch)).max(6) as f32;
 
@@ -1184,7 +1172,12 @@ fn paint_clip_midi_preview(
             match ev {
                 PatternEvent::Note {
                     at,
-                    pitch,
+                    duration,
+                    velocity,
+                    ..
+                }
+                | PatternEvent::Chord {
+                    at,
                     duration,
                     velocity,
                     ..
@@ -1196,20 +1189,22 @@ fn paint_clip_midi_preview(
                     }
                     let nx0 = geometry.x_of(s);
                     let nx1 = geometry.x_of(e).max(nx0 + 2.5);
-                    let frac = ((*pitch - min_pitch) as f32 / pitch_span).clamp(0.0, 1.0);
-                    let note_h = (content_rect.height() / (pitch_span + 2.0)).clamp(3.0, 7.0);
-                    let ny = content_rect.bottom()
-                        - note_h
-                        - frac * (content_rect.height() - note_h).max(0.0);
-                    let alpha = (0.55 + (*velocity as f32) * 0.42).clamp(0.55, 0.96);
-                    p.rect_filled(
-                        Rect::from_min_max(
-                            Pos2::new(nx0, ny),
-                            Pos2::new((nx1 - 1.0).max(nx0 + 2.0), ny + note_h),
-                        ),
-                        1.5,
-                        with_alpha(bright, alpha),
-                    );
+                    for pitch in ev.note_pitches() {
+                        let frac = ((pitch - min_pitch) as f32 / pitch_span).clamp(0.0, 1.0);
+                        let note_h = (content_rect.height() / (pitch_span + 2.0)).clamp(3.0, 7.0);
+                        let ny = content_rect.bottom()
+                            - note_h
+                            - frac * (content_rect.height() - note_h).max(0.0);
+                        let alpha = (0.55 + (*velocity as f32) * 0.42).clamp(0.55, 0.96);
+                        p.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(nx0, ny),
+                                Pos2::new((nx1 - 1.0).max(nx0 + 2.0), ny + note_h),
+                            ),
+                            1.5,
+                            with_alpha(bright, alpha),
+                        );
+                    }
                 }
                 PatternEvent::Hit {
                     at,

@@ -271,6 +271,7 @@ struct PatternEventDiff<'a> {
 fn event_velocity(ev: &PatternEvent) -> f64 {
     match ev {
         PatternEvent::Note { velocity, .. }
+        | PatternEvent::Chord { velocity, .. }
         | PatternEvent::Hit { velocity, .. }
         | PatternEvent::Sample { velocity, .. } => *velocity,
     }
@@ -278,9 +279,9 @@ fn event_velocity(ev: &PatternEvent) -> f64 {
 
 fn event_duration(ev: &PatternEvent) -> f64 {
     match ev {
-        PatternEvent::Note { duration, .. } | PatternEvent::Sample { duration, .. } => {
-            duration.as_f64()
-        }
+        PatternEvent::Note { duration, .. }
+        | PatternEvent::Chord { duration, .. }
+        | PatternEvent::Sample { duration, .. } => duration.as_f64(),
         PatternEvent::Hit { .. } => 0.2,
     }
 }
@@ -289,6 +290,7 @@ fn event_same_kind(a: &PatternEvent, b: &PatternEvent) -> bool {
     matches!(
         (a, b),
         (PatternEvent::Note { .. }, PatternEvent::Note { .. })
+            | (PatternEvent::Chord { .. }, PatternEvent::Chord { .. })
             | (PatternEvent::Hit { .. }, PatternEvent::Hit { .. })
             | (PatternEvent::Sample { .. }, PatternEvent::Sample { .. })
     )
@@ -312,6 +314,26 @@ fn event_exact_eq(a: &PatternEvent, b: &PatternEvent) -> bool {
                 ..
             },
         ) => a1 == a2 && p1 == p2 && d1 == d2 && (v1 - v2).abs() < 1e-6,
+        (
+            PatternEvent::Chord {
+                at: a1,
+                root: r1,
+                quality: q1,
+                inversion: i1,
+                duration: d1,
+                velocity: v1,
+                ..
+            },
+            PatternEvent::Chord {
+                at: a2,
+                root: r2,
+                quality: q2,
+                inversion: i2,
+                duration: d2,
+                velocity: v2,
+                ..
+            },
+        ) => a1 == a2 && r1 == r2 && q1 == q2 && i1 == i2 && d1 == d2 && (v1 - v2).abs() < 1e-6,
         (
             PatternEvent::Hit {
                 at: a1,
@@ -365,6 +387,24 @@ fn event_position_changed(a: &PatternEvent, b: &PatternEvent) -> bool {
             },
         ) => a1 != a2 || p1 != p2 || d1 != d2,
         (
+            PatternEvent::Chord {
+                at: a1,
+                root: r1,
+                quality: q1,
+                inversion: i1,
+                duration: d1,
+                ..
+            },
+            PatternEvent::Chord {
+                at: a2,
+                root: r2,
+                quality: q2,
+                inversion: i2,
+                duration: d2,
+                ..
+            },
+        ) => a1 != a2 || r1 != r2 || q1 != q2 || i1 != i2 || d1 != d2,
+        (
             PatternEvent::Hit {
                 at: a1, voice: vo1, ..
             },
@@ -399,6 +439,9 @@ fn event_distance(a: &PatternEvent, b: &PatternEvent) -> f64 {
     match (a, b) {
         (PatternEvent::Note { pitch: p1, .. }, PatternEvent::Note { pitch: p2, .. }) => {
             dt + f64::from((*p1 as i32 - *p2 as i32).abs()) * 0.25 + dv
+        }
+        (PatternEvent::Chord { root: r1, .. }, PatternEvent::Chord { root: r2, .. }) => {
+            dt + f64::from(r1.abs_diff(*r2)) * 0.25 + dv
         }
         (PatternEvent::Hit { voice: v1, .. }, PatternEvent::Hit { voice: v2, .. }) => {
             dt + if v1 == v2 { 0.0 } else { 1.5 } + dv
@@ -510,7 +553,7 @@ enum RollLane {
 impl RollLane {
     fn matches(&self, ev: &PatternEvent) -> bool {
         match (self, ev) {
-            (Self::Pitch(p), PatternEvent::Note { pitch, .. }) => p == pitch,
+            (Self::Pitch(p), event) => event.note_pitches().min().as_ref() == Some(p),
             (Self::Drum(v), PatternEvent::Hit { voice, .. }) => v == voice,
             (Self::Sample(m), PatternEvent::Sample { mapping, .. }) => m == mapping,
             _ => false,
@@ -542,9 +585,7 @@ fn drum_voice_name(voice: DrumVoice) -> &'static str {
 fn build_lanes<'a>(
     events: impl Iterator<Item = &'a PatternEvent> + Clone,
 ) -> (Vec<RollLane>, bool) {
-    let has_notes = events
-        .clone()
-        .any(|e| matches!(e, PatternEvent::Note { .. }));
+    let has_notes = events.clone().any(|e| e.note_pitches().next().is_some());
     let has_hits = events
         .clone()
         .any(|e| matches!(e, PatternEvent::Hit { .. }));
@@ -553,9 +594,9 @@ fn build_lanes<'a>(
         let mut lo = 127u8;
         let mut hi = 0u8;
         for ev in events {
-            if let PatternEvent::Note { pitch, .. } = ev {
-                lo = lo.min(*pitch);
-                hi = hi.max(*pitch);
+            if let Some(pitch) = ev.note_pitches().min() {
+                lo = lo.min(pitch);
+                hi = hi.max(pitch);
             }
         }
         lo = lo.saturating_sub(1);
@@ -671,6 +712,19 @@ fn draw_pattern_section(ui: &mut Ui, view: &SoundView<'_>, id: &str, changes: &[
                 view.other_word,
             );
             ui.add_space(6.0);
+        }
+
+        if let Some(arp) = &pattern.arpeggio {
+            ui.label(format!(
+                "Arpeggio from {} · {:?} · rate {} · gate {}/{} · {} octave(s) · seed {}",
+                arp.source,
+                arp.mode,
+                arp.rate,
+                arp.gate.numerator(),
+                arp.gate.denominator(),
+                arp.octaves,
+                arp.seed,
+            ));
         }
 
         // Piano roll / drum grid + synced velocity lane.
@@ -968,7 +1022,9 @@ fn paint_pattern_grid(
                     theme::drum_voice_color(*voice),
                 )
             }
-            PatternEvent::Note { .. } | PatternEvent::Sample { .. } => {
+            PatternEvent::Note { .. }
+            | PatternEvent::Chord { .. }
+            | PatternEvent::Sample { .. } => {
                 let end = x_of(ev.at().as_f64() + event_duration(ev));
                 ((end - 1.0).max(x0 + 5.0).min(grid.right() - 1.0), pat_color)
             }
@@ -1342,6 +1398,35 @@ fn summarize_pattern_diff(diff: &PatternEventDiff<'_>, meter: crate::time::Meter
                         "pitch {} → {}",
                         crate::model::format_pitch(*p0),
                         crate::model::format_pitch(*p1)
+                    ));
+                }
+                if d0 != d1 {
+                    parts.push(format!("len {d0} → {d1}"));
+                }
+            }
+            (
+                PatternEvent::Chord {
+                    root: r0,
+                    quality: q0,
+                    inversion: i0,
+                    duration: d0,
+                    ..
+                },
+                PatternEvent::Chord {
+                    root: r1,
+                    quality: q1,
+                    inversion: i1,
+                    duration: d1,
+                    ..
+                },
+            ) => {
+                if (r0, q0, i0) != (r1, q1, i1) {
+                    parts.push(format!(
+                        "{} {} inv {i0} → {} {} inv {i1}",
+                        crate::model::format_pitch(*r0),
+                        q0.token(),
+                        crate::model::format_pitch(*r1),
+                        q1.token(),
                     ));
                 }
                 if d0 != d1 {
@@ -1890,13 +1975,13 @@ fn paint_mini_clip_events(
         color.g().saturating_add(50),
         color.b().saturating_add(50),
     );
-    let (min_p, max_p) = pattern.events.iter().fold((127u8, 0u8), |(lo, hi), ev| {
-        if let PatternEvent::Note { pitch, .. } = ev {
-            (lo.min(*pitch), hi.max(*pitch))
-        } else {
-            (lo, hi)
-        }
-    });
+    let (min_p, max_p) = pattern
+        .events
+        .iter()
+        .flat_map(PatternEvent::note_pitches)
+        .fold((127u8, 0u8), |(lo, hi), pitch| {
+            (lo.min(pitch), hi.max(pitch))
+        });
     let pitch_span = f32::from(max_p.saturating_sub(min_p).max(6));
 
     for rep in 0..repeats {
@@ -1906,12 +1991,8 @@ fn paint_mini_clip_events(
         }
         for ev in &pattern.events {
             match ev {
-                PatternEvent::Note {
-                    at,
-                    pitch,
-                    duration,
-                    ..
-                } => {
+                PatternEvent::Note { at, duration, .. }
+                | PatternEvent::Chord { at, duration, .. } => {
                     let s = offset + at.as_f64();
                     let e = (s + duration.as_f64()).min(clip_start + clip_dur);
                     if s >= clip_start + clip_dur || e <= s {
@@ -1919,13 +2000,15 @@ fn paint_mini_clip_events(
                     }
                     let nx0 = x_of(s);
                     let nx1 = x_of(e).max(nx0 + 2.0);
-                    let frac = (f32::from(*pitch - min_p) / pitch_span).clamp(0.0, 1.0);
-                    let ny = content.bottom() - 3.5 - frac * (content.height() - 4.0).max(0.0);
-                    p.rect_filled(
-                        Rect::from_min_max(Pos2::new(nx0, ny), Pos2::new(nx1, ny + 3.0)),
-                        1.0,
-                        with_alpha(bright, 0.78),
-                    );
+                    for pitch in ev.note_pitches() {
+                        let frac = (f32::from(pitch - min_p) / pitch_span).clamp(0.0, 1.0);
+                        let ny = content.bottom() - 3.5 - frac * (content.height() - 4.0).max(0.0);
+                        p.rect_filled(
+                            Rect::from_min_max(Pos2::new(nx0, ny), Pos2::new(nx1, ny + 3.0)),
+                            1.0,
+                            with_alpha(bright, 0.78),
+                        );
+                    }
                 }
                 PatternEvent::Hit { at, voice, .. } => {
                     let s = offset + at.as_f64();

@@ -113,13 +113,31 @@ pub(crate) fn validate_project_with_topology(
     if !diagnostics.has_errors()
         && let Err(error) = crate::engine::schedule::compile_schedules(project)
     {
-        diagnostics.push(
-            Diagnostic::error(
-                "CRV091",
-                format!("runtime resource bound exceeded: {error}"),
-            )
-            .with_help("reduce Tracks, dense simultaneous Events, or loop-expanded Clip length"),
-        );
+        if let crate::engine::EngineError::ArpeggioPitch { pattern, .. } = &error
+            && let Some(arp) = project
+                .song
+                .patterns
+                .iter()
+                .find(|item| item.id == *pattern)
+                .and_then(|item| item.arpeggio.as_ref())
+        {
+            source_site_error(
+                &mut diagnostics,
+                "CRV226",
+                error.to_string(),
+                &arp.sites.octaves,
+            );
+        } else {
+            diagnostics.push(
+                Diagnostic::error(
+                    "CRV091",
+                    format!("runtime resource bound exceeded: {error}"),
+                )
+                .with_help(
+                    "reduce Tracks, dense simultaneous Events, or loop-expanded Clip length",
+                ),
+            );
+        }
     }
     if let Some(inventory) = inventory {
         diagnostics.extend(validate_asset_contents(project, inventory));
@@ -637,13 +655,40 @@ pub fn check_musical_sketch(project: &Project) -> CheckReport {
         .iter()
         .map(|pattern| (pattern.id.as_str(), pattern))
         .collect();
+    let has_lineage = project
+        .song
+        .patterns
+        .iter()
+        .any(|pattern| pattern.source_pattern().is_some());
+    let derived_schedules = if has_lineage && !diagnostics.has_errors() {
+        crate::engine::schedule::compile_schedules(project).ok()
+    } else {
+        None
+    };
     let track_has_event = |track: &crate::model::Track, pitched: bool| {
+        use crate::engine::schedule::RuntimeEvent;
         track.clips.iter().any(|clip| {
             patterns.get(clip.pattern.as_str()).is_some_and(|pattern| {
+                if pattern.source_pattern().is_some() {
+                    return derived_schedules.iter().flatten().any(|schedule| {
+                        schedule.track_id == track.id
+                            && schedule.events.iter().any(|event| {
+                                event.clip_id() == clip.id
+                                    && if pitched {
+                                        matches!(event.kind, RuntimeEvent::NoteOn { .. })
+                                    } else {
+                                        matches!(event.kind, RuntimeEvent::Hit { .. })
+                                    }
+                            })
+                    });
+                }
                 pattern.events.iter().any(|event| {
                     event.at() < clip.duration
                         && if pitched {
-                            matches!(event, PatternEvent::Note { .. })
+                            matches!(
+                                event,
+                                PatternEvent::Note { .. } | PatternEvent::Chord { .. }
+                            )
                         } else {
                             matches!(event, PatternEvent::Hit { .. })
                         }

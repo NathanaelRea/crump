@@ -913,6 +913,7 @@ pub fn create_pattern_note(
         .iter()
         .find(|pattern| pattern.id == pattern_id)
         .ok_or_else(|| EditError::UnknownTarget(format!("Pattern `{pattern_id}`")))?;
+    require_concrete_pattern(pattern)?;
     let (file, offset, indentation) = block_insertion(
         bundle,
         &pattern.location,
@@ -954,6 +955,7 @@ pub fn create_pattern_hit(
         .iter()
         .find(|pattern| pattern.id == pattern_id)
         .ok_or_else(|| EditError::UnknownTarget(format!("Pattern `{pattern_id}`")))?;
+    require_concrete_pattern(pattern)?;
     let (file, offset, indentation) = block_insertion(
         bundle,
         &pattern.location,
@@ -976,10 +978,7 @@ pub fn delete_pattern_event(
     event_index: usize,
 ) -> Result<CheckedReplacement, EditError> {
     let (_, event) = pattern_event(bundle, pattern_id, event_index)?;
-    let site = match event {
-        PatternEvent::Note { site, .. } | PatternEvent::Hit { site, .. } => site,
-        PatternEvent::Sample { sites, .. } => &sites.site,
-    };
+    let site = event.site();
     let location = SourceLocation {
         file: site.file.clone(),
         start: site.start,
@@ -1160,6 +1159,16 @@ fn line_replacement(
     })
 }
 
+fn require_concrete_pattern(pattern: &crate::model::Pattern) -> Result<(), EditError> {
+    if pattern.source_pattern().is_some() {
+        return Err(EditError::WrongTargetKind(format!(
+            "derived Pattern `{}` inherits its Events and Parameter locks",
+            pattern.id
+        )));
+    }
+    Ok(())
+}
+
 fn pattern_event<'a>(
     bundle: &'a ProjectBundle,
     pattern_id: &str,
@@ -1174,6 +1183,7 @@ fn pattern_event<'a>(
         .iter()
         .find(|pattern| pattern.id == pattern_id)
         .ok_or_else(|| EditError::UnknownTarget(format!("Pattern `{pattern_id}`")))?;
+    require_concrete_pattern(pattern)?;
     let event = pattern.events.get(event_index).ok_or_else(|| {
         EditError::UnknownTarget(format!("Event {event_index} in Pattern `{pattern_id}`"))
     })?;

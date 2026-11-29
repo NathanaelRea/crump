@@ -647,8 +647,7 @@ pub fn delete_pattern_variation(
         .song
         .patterns
         .iter()
-        .filter_map(|candidate| candidate.variation.as_ref())
-        .any(|variation| variation.source == pattern_id)
+        .any(|candidate| candidate.source_pattern() == Some(pattern_id))
         || project
             .song
             .tracks
@@ -708,16 +707,16 @@ fn pattern_lineage_reaches(
         if current == target_id || !seen.insert(current) {
             return true;
         }
-        let Some(variation) = project
+        let Some(source) = project
             .song
             .patterns
             .iter()
             .find(|pattern| pattern.id == current)
-            .and_then(|pattern| pattern.variation.as_ref())
+            .and_then(crate::model::Pattern::source_pattern)
         else {
             return false;
         };
-        current = &variation.source;
+        current = source;
     }
 }
 
@@ -773,12 +772,7 @@ pub fn create_parameter_lock(
         .iter()
         .find(|pattern| pattern.id == placement.pattern)
         .ok_or_else(|| EditError::UnknownTarget(format!("Pattern `{}`", placement.pattern)))?;
-    if pattern.variation.is_some() {
-        return Err(EditError::WrongTargetKind(
-            "Parameter locks are authored on source Patterns and inherited by Variations"
-                .to_owned(),
-        ));
-    }
+    super::require_concrete_pattern(pattern)?;
     if !valid_source_id(&placement.id) || pattern.locks.iter().any(|lock| lock.id == placement.id) {
         return Err(EditError::InvalidValue(
             "Parameter lock ID must be fresh and source-safe within the Pattern".to_owned(),
@@ -1461,13 +1455,12 @@ fn validate_clip_values_with_end(
             "Clip transpose must be between -127st and 127st".to_owned(),
         ));
     }
-    if pattern.events.iter().any(|event| {
-        matches!(
-            event,
-            PatternEvent::Note { pitch, .. }
-                if !(0..=127).contains(&(i16::from(*pitch) + values.transpose_semitones))
-        )
-    }) {
+    if pattern
+        .events
+        .iter()
+        .flat_map(PatternEvent::note_pitches)
+        .any(|pitch| !(0..=127).contains(&(i16::from(pitch) + values.transpose_semitones)))
+    {
         return Err(EditError::InvalidValue(
             "Clip transpose moves a note outside the MIDI pitch domain".to_owned(),
         ));
@@ -1582,8 +1575,8 @@ pub fn set_note_pitch(
         PatternEvent::Note { pitch_site, .. } => {
             Ok(CheckedReplacement::at(pitch_site, format_pitch(pitch)))
         }
-        PatternEvent::Hit { .. } | PatternEvent::Sample { .. } => Err(EditError::WrongTargetKind(
-            "this Event has no pitched-note value".to_owned(),
+        _ => Err(EditError::WrongTargetKind(
+            "only a standalone Note has a directly editable pitch".to_owned(),
         )),
     }
 }
@@ -1612,6 +1605,7 @@ pub fn set_event_at(
     }
     let site = match event {
         PatternEvent::Note { at_site, .. } | PatternEvent::Hit { at_site, .. } => at_site,
+        PatternEvent::Chord { sites, .. } => &sites.at,
         PatternEvent::Sample { sites, .. } => &sites.at,
     };
     Ok(CheckedReplacement::at(site, parsed.to_string()))
@@ -1641,6 +1635,9 @@ pub fn set_note_duration(
         PatternEvent::Note { duration_site, .. } => {
             Ok(CheckedReplacement::at(duration_site, parsed.to_string()))
         }
+        PatternEvent::Chord { sites, .. } => {
+            Ok(CheckedReplacement::at(&sites.duration, parsed.to_string()))
+        }
         PatternEvent::Sample { sites, .. } => {
             Ok(CheckedReplacement::at(&sites.duration, parsed.to_string()))
         }
@@ -1669,6 +1666,7 @@ pub fn set_event_velocity(
         PatternEvent::Note { velocity_site, .. } | PatternEvent::Hit { velocity_site, .. } => {
             velocity_site
         }
+        PatternEvent::Chord { sites, .. } => &sites.velocity,
         PatternEvent::Sample { sites, .. } => &sites.velocity,
     };
     Ok(CheckedReplacement::at(

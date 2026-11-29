@@ -2890,3 +2890,103 @@ fn mix_level_to_writes_history_reports_peak_and_is_idempotent_within_tolerance()
     let history = response(&invoke(&root, &["history", "list"]));
     assert_eq!(history["data"]["entries"].as_array().unwrap().len(), 3);
 }
+
+#[test]
+fn chord_and_arpeggio_inspect_edit_and_render_preserve_authored_structure() {
+    let root = fixture_project();
+    let path = root.path().join("project.crump");
+    let source = fs::read_to_string(&path)
+        .unwrap()
+        .replace("note 0beat C4 1beat 0.8", "chord 0beat C4 maj7 1beat 0.8 inversion 1 # voicing")
+        .replace(
+            "    pattern beat 1bar {",
+            "    pattern rolling 1bar arp melody {\n      mode up_down\n      rate 1/4beat\n      gate 0.5\n      octaves 2\n      seed 7\n    }\n    pattern beat 1bar {",
+        )
+        .replace("clip melody pattern melody", "clip melody pattern rolling");
+    fs::write(&path, &source).unwrap();
+    publish(&root);
+
+    let inspect = invoke(&root, &["inspect"]);
+    assert!(inspect.status.success(), "{inspect:?}");
+    let data = response(&inspect);
+    let patterns = data["data"]["project"]["song"]["patterns"]
+        .as_array()
+        .unwrap();
+    let chord = &patterns[0]["events"][0];
+    assert_eq!(chord["kind"], "chord");
+    assert_eq!(chord["quality"], "maj7");
+    assert_eq!(chord["root"], 60);
+    assert_eq!(chord["inversion"], 1);
+    assert_eq!(patterns[1]["id"], "rolling");
+    assert_eq!(patterns[1]["events"], serde_json::json!([]));
+    assert_eq!(patterns[1]["arpeggio"]["source"], "melody");
+    assert_eq!(patterns[1]["arpeggio"]["mode"], "up_down");
+    assert_eq!(
+        patterns[1]["arpeggio"]["gate"],
+        serde_json::json!({"numerator": 1, "denominator": 2})
+    );
+
+    for arguments in [
+        ["edit", "note-pitch", "melody", "0", "G4"],
+        ["edit", "event-velocity", "rolling", "0", "0.5"],
+    ] {
+        let rejected = invoke(&root, &arguments);
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
+    for arguments in [
+        ["edit", "event-time", "melody", "0", "1/4beat"],
+        ["edit", "event-velocity", "melody", "0", "0.7"],
+        ["edit", "note-duration", "melody", "0", "3/4beat"],
+    ] {
+        let updated = invoke(&root, &arguments);
+        assert!(updated.status.success(), "{updated:?}");
+    }
+    let edited = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        edited,
+        source.replace(
+            "chord 0beat C4 maj7 1beat 0.8",
+            "chord 1/4qn C4 maj7 3/4qn 0.7"
+        )
+    );
+
+    let render = [
+        "render",
+        "--output",
+        "render",
+        "--stem",
+        "track/lead:post_fader",
+    ];
+    let first = invoke(&root, &render);
+    assert!(first.status.success(), "{first:?}");
+    let wav = fs::read(root.path().join("render/master.wav")).unwrap();
+    let manifest = response(&first);
+    let hash = &manifest["data"]["render"]["manifest"]["wav_sha256"];
+    let actual_hash: String = Sha256::digest(&wav)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(hash, &actual_hash);
+    let stem = root.path().join("render/stem-track-lead-post_fader.wav");
+    let mut reader = hound::WavReader::open(stem).unwrap();
+    assert!(
+        reader
+            .samples::<f32>()
+            .any(|sample| sample.unwrap().abs() > 0.01)
+    );
+
+    let source_reordered = edited.replace(
+        "chord 1/4qn C4 maj7 3/4qn 0.7 inversion 1 # voicing\n      note 1beat E4 1beat 0.75",
+        "note 1beat E4 1beat 0.75\n      chord 1/4qn C4 maj7 3/4qn 0.7 inversion 1 # voicing",
+    );
+    assert_ne!(edited, source_reordered);
+    fs::write(&path, source_reordered).unwrap();
+    publish(&root);
+    let second = invoke(&root, &render);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(
+        &response(&second)["data"]["render"]["manifest"]["wav_sha256"],
+        hash
+    );
+}

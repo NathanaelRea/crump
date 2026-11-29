@@ -3613,7 +3613,7 @@ impl Workspace {
         match event {
             PatternEvent::Note { .. } => self.open_note_pitch(),
             PatternEvent::Hit { .. } => self.open_hit_voice(),
-            PatternEvent::Sample { .. } => self.open_note_duration(),
+            PatternEvent::Chord { .. } | PatternEvent::Sample { .. } => self.open_note_duration(),
         }
     }
 
@@ -3625,7 +3625,7 @@ impl Workspace {
             return;
         };
         let Some(PatternEvent::Note { pitch, .. }) = pattern.events.get(self.selected_event) else {
-            self.status = "Selected percussion hit has no pitch".to_owned();
+            self.status = "Only a standalone Note has a directly editable pitch".to_owned();
             return;
         };
         self.modal = Some(Modal::Input {
@@ -3670,9 +3670,11 @@ impl Workspace {
             return;
         };
         let duration = match pattern.events.get(self.selected_event) {
-            Some(PatternEvent::Note { duration, .. } | PatternEvent::Sample { duration, .. }) => {
-                *duration
-            }
+            Some(
+                PatternEvent::Note { duration, .. }
+                | PatternEvent::Chord { duration, .. }
+                | PatternEvent::Sample { duration, .. },
+            ) => *duration,
             _ => {
                 self.status = "Selected percussion hit has no duration".to_owned();
                 return;
@@ -3702,6 +3704,7 @@ impl Workspace {
         };
         let velocity = match event {
             PatternEvent::Note { velocity, .. }
+            | PatternEvent::Chord { velocity, .. }
             | PatternEvent::Hit { velocity, .. }
             | PatternEvent::Sample { velocity, .. } => *velocity,
         };
@@ -4297,6 +4300,10 @@ impl Workspace {
                     event: self.selected_event,
                     voice: format!("{:?}", voices[next]).to_lowercase(),
                 }
+            }
+            PatternEvent::Chord { .. } => {
+                self.status = "Edit chord root, quality, and inversion in source".to_owned();
+                return;
             }
             PatternEvent::Sample { .. } => {
                 self.status = "Edit rejected: wrong edit target kind: sample occurrences use exact region/velocity edits".to_owned();
@@ -5188,9 +5195,9 @@ fn event_is_active(app: &Workspace, pattern_id: &str, event: &PatternEvent) -> b
             let local = position - start;
             let onset = event.at().as_f64();
             let activity_duration = match event {
-                PatternEvent::Note { duration, .. } | PatternEvent::Sample { duration, .. } => {
-                    duration.as_f64()
-                }
+                PatternEvent::Note { duration, .. }
+                | PatternEvent::Chord { duration, .. }
+                | PatternEvent::Sample { duration, .. } => duration.as_f64(),
                 PatternEvent::Hit { .. } => 0.125,
             };
             match clip.mode {

@@ -141,6 +141,20 @@ impl MusicalTime {
             self.denominator,
         )
     }
+
+    /// Checked product with an exact rational scalar.
+    pub(crate) fn checked_product(self, scalar: Self) -> Result<Self, TimeError> {
+        let left = gcd(self.numerator.unsigned_abs(), scalar.denominator as u64) as i64;
+        let right = gcd(scalar.numerator.unsigned_abs(), self.denominator as u64) as i64;
+        Self::new(
+            (self.numerator / left)
+                .checked_mul(scalar.numerator / right)
+                .ok_or(TimeError::Overflow)?,
+            (self.denominator / right)
+                .checked_mul(scalar.denominator / left)
+                .ok_or(TimeError::Overflow)?,
+        )
+    }
 }
 
 impl Ord for MusicalTime {
@@ -242,7 +256,7 @@ pub fn parse_musical_time(value: &str, meter: Meter) -> Result<MusicalTime, Time
         "bar" => meter.bar_length()?,
         _ => MusicalTime::whole(1),
     };
-    multiply_rationals(scalar, unit_length)
+    scalar.checked_product(unit_length)
 }
 
 /// Parses seconds from `2s`, `250ms`, or a bare seconds value.
@@ -267,7 +281,7 @@ pub fn parse_seconds(value: &str) -> Result<f64, TimeError> {
     Ok(seconds)
 }
 
-fn parse_rational(value: &str) -> Result<MusicalTime, TimeError> {
+pub(crate) fn parse_rational(value: &str) -> Result<MusicalTime, TimeError> {
     if let Some((numerator, denominator)) = value.split_once('/') {
         return MusicalTime::new(
             numerator.parse().map_err(|_| TimeError::InvalidDuration)?,
@@ -300,17 +314,6 @@ fn parse_rational(value: &str) -> Result<MusicalTime, TimeError> {
             .and_then(|n| n.checked_add(fraction))
             .ok_or(TimeError::Overflow)?,
         scale,
-    )
-}
-
-fn multiply_rationals(lhs: MusicalTime, rhs: MusicalTime) -> Result<MusicalTime, TimeError> {
-    MusicalTime::new(
-        lhs.numerator
-            .checked_mul(rhs.numerator)
-            .ok_or(TimeError::Overflow)?,
-        lhs.denominator
-            .checked_mul(rhs.denominator)
-            .ok_or(TimeError::Overflow)?,
     )
 }
 
