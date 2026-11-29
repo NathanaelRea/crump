@@ -102,7 +102,10 @@ pub(super) const fn drum_voice_color(voice: crate::model::DrumVoice) -> Color32 
 pub(super) const fn processor_color(kind: ProcessorKind) -> Color32 {
     match kind {
         ProcessorKind::Eq => ACCENT_CYAN,
-        ProcessorKind::Compressor | ProcessorKind::Gate | ProcessorKind::Limiter => ACCENT_AMBER,
+        ProcessorKind::Compressor
+        | ProcessorKind::Gate
+        | ProcessorKind::TransientShaper
+        | ProcessorKind::Limiter => ACCENT_AMBER,
         ProcessorKind::Delay
         | ProcessorKind::Convolution
         | ProcessorKind::Reverb
@@ -121,6 +124,7 @@ pub(super) const fn processor_title(kind: ProcessorKind) -> &'static str {
         ProcessorKind::Eq => "Equalizer",
         ProcessorKind::Compressor => "Compressor",
         ProcessorKind::Gate => "Gate",
+        ProcessorKind::TransientShaper => "Transient Shaper",
         ProcessorKind::Delay => "Delay",
         ProcessorKind::Reverb => "Reverb",
         ProcessorKind::Convolution => "Convolution",

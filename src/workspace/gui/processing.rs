@@ -14,6 +14,7 @@ use super::widgets::{
 use super::*;
 use crate::engine::mix_graph::CompiledProcessorInspection;
 use crate::model::{ProcessorKind, Unit};
+use crate::processor_semantics::descriptor;
 
 const CARD_WIDTH: f32 = 278.0;
 /// Width of one knob column inside a device card.
@@ -391,7 +392,13 @@ fn signal_connector(
 }
 
 /// Sensible physical default for double-click reset on processor settings.
-fn sensible_default_for(key: &str, unit: Unit, min: f64, max: f64) -> f64 {
+fn sensible_default_for(kind: ProcessorKind, key: &str, unit: Unit, min: f64, max: f64) -> f64 {
+    if kind == ProcessorKind::TransientShaper
+        && let Some((_, _, _, default)) =
+            descriptor(kind, key).and_then(|setting| setting.contract.continuous())
+    {
+        return default;
+    }
     let k = key.to_ascii_lowercase();
     let raw = if k.contains("gain") || k.contains("makeup") || k.contains("output") {
         0.0
@@ -726,6 +733,7 @@ fn device_card(
                                                     };
                                                     let label = short_setting_label(&setting.key);
                                                     let default_val = sensible_default_for(
+                                                        proc.kind,
                                                         &setting.key,
                                                         *unit,
                                                         *min,
@@ -1080,8 +1088,13 @@ fn focused_device_inspector(
                                 Vec2::new(slot_w, 96.0),
                                 Layout::top_down(Align::Center),
                                 |ui| {
-                                    let default_val =
-                                        sensible_default_for(&setting.key, *unit, *min, *max);
+                                    let default_val = sensible_default_for(
+                                        proc.kind,
+                                        &setting.key,
+                                        *unit,
+                                        *min,
+                                        *max,
+                                    );
                                     let out = rotary_knob(
                                         ui,
                                         cx.state,
@@ -1257,6 +1270,7 @@ fn paint_deep_analyzer(
             );
             paint_dynamics_preview(painter, graph, proc, curve_color, gr_db, in_peak, true);
         }
+        ProcessorKind::TransientShaper => {}
         _ => {
             paint_fx_transfer_preview(painter, plot, proc, curve_color, true);
         }
@@ -1390,6 +1404,7 @@ fn visualizer_bay(
                 false,
             );
         }
+        ProcessorKind::TransientShaper => {}
         _ => {
             paint_fx_transfer_preview(painter, center, proc, curve_color, false);
         }

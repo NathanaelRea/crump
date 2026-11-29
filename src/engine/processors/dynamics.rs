@@ -171,6 +171,81 @@ impl GateState {
     }
 }
 
+pub(super) const TRANSIENT_SHAPER_WORK_UNITS: u64 = 48;
+
+const TRANSIENT_GAIN_SMOOTH_SECONDS: f64 = 0.001;
+// Well below the smallest input sample, even after one follower step.
+const TRANSIENT_ENVELOPE_FLOOR: f64 = 1.0e-60;
+
+/// Linked differential envelopes and smoothed applied gain for a transient shaper.
+#[derive(Debug, Clone)]
+pub(super) struct TransientShaperState {
+    fast_envelope: f64,
+    slow_envelope: f64,
+    gain: Option<f64>,
+    gain_coefficient: f64,
+}
+
+impl TransientShaperState {
+    pub(super) fn new(sample_rate: u32) -> Self {
+        Self {
+            fast_envelope: 0.0,
+            slow_envelope: 0.0,
+            gain: None,
+            gain_coefficient: time_coefficient(TRANSIENT_GAIN_SMOOTH_SECONDS, sample_rate),
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.fast_envelope = 0.0;
+        self.slow_envelope = 0.0;
+        self.gain = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn process(
+        &mut self,
+        sample: [f32; 2],
+        attack_db: f64,
+        sustain_db: f64,
+        fast_seconds: f64,
+        slow_seconds: f64,
+        mix: f64,
+        output_db: f64,
+        sample_rate: u32,
+    ) -> [f32; 2] {
+        let detector = f64::from(sample[0].abs().max(sample[1].abs()));
+        self.fast_envelope = follow(self.fast_envelope, fast_seconds, detector, sample_rate);
+        self.slow_envelope = follow(self.slow_envelope, slow_seconds, detector, sample_rate);
+        let difference = (self.fast_envelope - self.slow_envelope)
+            / self
+                .fast_envelope
+                .max(self.slow_envelope)
+                .max(TRANSIENT_ENVELOPE_FLOOR);
+        let shape_db = attack_db * difference.max(0.0) + sustain_db * (-difference).max(0.0);
+        let wet_gain = f64::from(db_gain(shape_db));
+        let output_gain = f64::from(db_gain(output_db));
+        let target_gain = (1.0 + mix * (wet_gain - 1.0)) * output_gain;
+        let gain =
+            target_gain + self.gain_coefficient * (self.gain.unwrap_or(output_gain) - target_gain);
+        self.gain = Some(gain);
+
+        // Apply one positive gain to both channels. Clamp only at the float limit.
+        let limit = f64::from(f32::MAX);
+        sample.map(|value| (f64::from(value) * gain).clamp(-limit, limit) as f32)
+    }
+}
+
+fn follow(envelope: f64, seconds: f64, detector: f64, sample_rate: u32) -> f64 {
+    let coefficient = time_coefficient(seconds, sample_rate);
+    let next = coefficient * envelope + (1.0 - coefficient) * detector;
+    if next < TRANSIENT_ENVELOPE_FLOOR {
+        0.0
+    } else {
+        next
+    }
+}
+
 pub(super) fn time_coefficient(seconds: f64, sample_rate: u32) -> f64 {
     (-1.0 / (seconds.max(1.0e-6) * f64::from(sample_rate))).exp()
 }

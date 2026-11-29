@@ -78,6 +78,14 @@ pub(super) enum ProcessorConfig {
         rms: bool,
         mix: Scalar,
     },
+    TransientShaper {
+        attack: Scalar,
+        sustain: Scalar,
+        fast: Scalar,
+        slow: Scalar,
+        mix: Scalar,
+        output: Scalar,
+    },
     Delay {
         time: Scalar,
         feedback: Scalar,
@@ -400,6 +408,14 @@ impl ProcessorProgram {
                 rms: settings.choice("detector") == Some("rms"),
                 mix: scalar("mix")?,
             },
+            ProcessorKind::TransientShaper => ProcessorConfig::TransientShaper {
+                attack: scalar("attack")?,
+                sustain: scalar("sustain")?,
+                fast: scalar("fast")?,
+                slow: scalar("slow")?,
+                mix: scalar("mix")?,
+                output: scalar("output")?,
+            },
             ProcessorKind::Delay => ProcessorConfig::Delay {
                 time: scalar("time")?,
                 feedback: scalar("feedback")?,
@@ -687,6 +703,7 @@ impl ProcessorProgram {
             ),
             ProcessorConfig::Compressor { .. }
             | ProcessorConfig::Gate { .. }
+            | ProcessorConfig::TransientShaper { .. }
             | ProcessorConfig::Crusher { .. }
             | ProcessorConfig::Utility { .. }
             | ProcessorConfig::Latency => 0,
@@ -703,6 +720,7 @@ impl ProcessorProgram {
             ProcessorConfig::Eq { bands } => 24_u64.saturating_mul(bands.len() as u64),
             ProcessorConfig::Compressor { .. } => 28,
             ProcessorConfig::Gate { .. } => 32,
+            ProcessorConfig::TransientShaper { .. } => TRANSIENT_SHAPER_WORK_UNITS,
             ProcessorConfig::Delay { .. } => 32,
             ProcessorConfig::Convolution(program) => estimate(program.frames, self.sample_rate).1,
             ProcessorConfig::Reverb { .. } => 160,
@@ -866,6 +884,7 @@ pub(crate) fn authored_processor_estimate(
         }
         ProcessorKind::Compressor => (0, 28),
         ProcessorKind::Gate => (0, 32),
+        ProcessorKind::TransientShaper => (0, TRANSIENT_SHAPER_WORK_UNITS),
         ProcessorKind::Saturation => (
             stereo_delay_heap_bytes(
                 u32::try_from(OVERSAMPLING_ROUND_TRIP_LATENCY_FRAMES).unwrap_or(u32::MAX),

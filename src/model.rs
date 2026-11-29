@@ -1134,6 +1134,8 @@ pub enum ProcessorKind {
     Compressor,
     /// Sidechain-capable gate/downward expander.
     Gate,
+    /// Level-independent linked-stereo transient and sustain gain.
+    TransientShaper,
     /// Fractional stereo delay.
     Delay,
     /// Zero-latency stereo impulse-response convolution.
@@ -1163,6 +1165,7 @@ impl FromStr for ProcessorKind {
             "eq" | "equalizer" => Ok(Self::Eq),
             "compressor" | "comp" => Ok(Self::Compressor),
             "gate" | "expander" => Ok(Self::Gate),
+            "transient_shaper" | "transient" => Ok(Self::TransientShaper),
             "delay" => Ok(Self::Delay),
             "reverb" => Ok(Self::Reverb),
             "convolution" => Ok(Self::Convolution),

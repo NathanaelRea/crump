@@ -240,6 +240,10 @@ The source-backed boolean `bypass` value on a processor. It is a step Parameter,
 
 One sidechain-capable native processor whose linked detector, Schmitt threshold/hysteresis, hold, attack/release, range, ratio, and mix are explicit physical Parameters. Gate and downward-expander modes share one zero-latency, fixed-state, continuing-bypass contract and consume at most one latency-compensated named Audio sidechain.
 
+### Transient Shaper
+
+A native insert that boosts or cuts attacks and tails independently. Its linked stereo detector uses the relative difference between fast and slow envelopes to distinguish rising attacks from decaying sustain independently of input level.
+
 ### Bounded Stutter
 
 A native preceding-audio repeater with one compile-time-sized ring, exact musical slice and interval durations, finite repeats, rising-edge and absolute-cycle seeded triggers, and crossfade bounded to half the slice. Warm-up and active-repeat triggers are ignored and reported rather than restarting or queueing; the tail can never exceed repeats × slice.
