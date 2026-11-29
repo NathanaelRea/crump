@@ -1,10 +1,11 @@
-//! Pattern, event, and Pattern Variation validation.
+//! Concrete and derived Pattern validation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     diagnostic::{Diagnostic, Diagnostics},
-    model::{Pattern, PatternEvent, Project},
+    model::{ArpeggioPattern, Pattern, PatternEvent, Project},
+    time::MusicalTime,
 };
 
 use super::{located_error, source_site_error, valid_id};
@@ -34,27 +35,58 @@ pub(super) fn validate_patterns(project: &Project, diagnostics: &mut Diagnostics
                 &pattern.location,
             );
         }
-        if let Some(variation) = &pattern.variation {
-            let source = patterns.get(variation.source.as_str()).copied();
-            if source.is_none() {
-                source_site_error(
+        if let Some(source_id) = pattern.source_pattern() {
+            let (kind, source_site) = if let Some(variation) = &pattern.variation {
+                ("Pattern Variation", &variation.sites.source)
+            } else {
+                (
+                    "Arpeggio Pattern",
+                    &pattern
+                        .arpeggio
+                        .as_ref()
+                        .expect("derived Pattern")
+                        .sites
+                        .source,
+                )
+            };
+            match patterns.get(source_id) {
+                None => source_site_error(
                     diagnostics,
                     "CRV153",
-                    format!(
-                        "Pattern Variation references missing Pattern `{}`",
-                        variation.source
-                    ),
-                    &variation.sites.source,
-                );
-            }
-            if source.is_some_and(|source| source.span != pattern.span) {
-                source_site_error(
+                    format!("{kind} references missing Pattern `{source_id}`"),
+                    source_site,
+                ),
+                Some(source) if source.span != pattern.span => source_site_error(
                     diagnostics,
                     "CRV154",
-                    "Pattern Variation span must equal its source Pattern span",
+                    format!("{kind} span must equal its source Pattern span"),
                     &pattern.span_site,
+                ),
+                Some(_) => {}
+            }
+            if !pattern.events.is_empty()
+                || !pattern.locks.is_empty()
+                || (pattern.variation.is_some() && pattern.arpeggio.is_some())
+            {
+                located_error(
+                    diagnostics,
+                    "CRV159",
+                    format!(
+                        "{kind} cannot also contain another derivation, Events, or Parameter locks"
+                    ),
+                    &pattern.location,
                 );
             }
+            if pattern_lineage_has_cycle(&pattern.id, &patterns) {
+                located_error(
+                    diagnostics,
+                    "CRV160",
+                    format!("{kind} lineage contains a cycle"),
+                    &pattern.location,
+                );
+            }
+        }
+        if let Some(variation) = &pattern.variation {
             if variation.rotate < crate::time::MusicalTime::ZERO || variation.rotate >= pattern.span
             {
                 source_site_error(
@@ -90,22 +122,9 @@ pub(super) fn validate_patterns(project: &Project, diagnostics: &mut Diagnostics
                     &variation.sites.probability,
                 );
             }
-            if !pattern.events.is_empty() || !pattern.locks.is_empty() {
-                located_error(
-                    diagnostics,
-                    "CRV159",
-                    "Pattern Variation cannot also contain flattened Events or Parameter locks",
-                    &pattern.location,
-                );
-            }
-            if pattern_variation_has_cycle(&pattern.id, &patterns) {
-                located_error(
-                    diagnostics,
-                    "CRV160",
-                    "Pattern Variation lineage contains a cycle",
-                    &pattern.location,
-                );
-            }
+        }
+        if let Some(arp) = &pattern.arpeggio {
+            validate_arpeggio(pattern, arp, diagnostics);
         }
         let mut lock_ids = BTreeSet::new();
         let mut lock_positions = BTreeSet::new();
@@ -157,15 +176,39 @@ pub(super) fn validate_patterns(project: &Project, diagnostics: &mut Diagnostics
                 PatternEvent::Note {
                     duration, velocity, ..
                 } => {
-                    if !duration.is_positive() {
+                    validate_note_properties(*duration, *velocity, event, diagnostics);
+                }
+                PatternEvent::Chord {
+                    root,
+                    quality,
+                    duration,
+                    velocity,
+                    inversion,
+                    sites,
+                    ..
+                } => {
+                    validate_note_properties(*duration, *velocity, event, diagnostics);
+                    if *inversion >= quality.intervals().len() as u64 {
                         source_site_error(
                             diagnostics,
-                            "CRV063",
-                            "note duration must be positive",
-                            event.site(),
+                            "CRV221",
+                            format!(
+                                "chord inversion must be between 0 and {}",
+                                quality.intervals().len() - 1
+                            ),
+                            sites.inversion.as_ref().unwrap_or(&sites.quality),
+                        );
+                    } else if quality
+                        .voiced_pitches(*root, *inversion)
+                        .any(|pitch| pitch > 127)
+                    {
+                        source_site_error(
+                            diagnostics,
+                            "CRV222",
+                            "voiced chord pitches must be inside C-1..G9",
+                            sites.inversion.as_ref().unwrap_or(&sites.root),
                         );
                     }
-                    validate_velocity(*velocity, event.site(), diagnostics);
                 }
                 PatternEvent::Hit { velocity, .. } => {
                     validate_velocity(*velocity, event.site(), diagnostics)
@@ -257,7 +300,7 @@ pub(super) fn validate_patterns(project: &Project, diagnostics: &mut Diagnostics
     }
 }
 
-fn pattern_variation_has_cycle(start: &str, patterns: &BTreeMap<&str, &Pattern>) -> bool {
+fn pattern_lineage_has_cycle(start: &str, patterns: &BTreeMap<&str, &Pattern>) -> bool {
     let mut seen = BTreeSet::new();
     let mut current = start;
     loop {
@@ -267,11 +310,66 @@ fn pattern_variation_has_cycle(start: &str, patterns: &BTreeMap<&str, &Pattern>)
         let Some(pattern) = patterns.get(current) else {
             return false;
         };
-        let Some(variation) = &pattern.variation else {
+        let Some(source) = pattern.source_pattern() else {
             return false;
         };
-        current = &variation.source;
+        current = source;
     }
+}
+
+fn validate_arpeggio(pattern: &Pattern, arp: &ArpeggioPattern, diagnostics: &mut Diagnostics) {
+    if !arp.rate.is_positive()
+        || (pattern.span.is_positive()
+            && !arp
+                .step_count(pattern.span)
+                .is_some_and(|steps| arp.rate.checked_mul(steps - 1).is_ok()))
+    {
+        source_site_error(
+            diagnostics,
+            "CRV223",
+            format!(
+                "arpeggio rate must be positive with at most {} representable steps",
+                ArpeggioPattern::MAX_STEPS
+            ),
+            &arp.sites.rate,
+        );
+    }
+    if arp.gate <= MusicalTime::ZERO
+        || arp.gate > MusicalTime::whole(1)
+        || arp.rate.checked_product(arp.gate).is_err()
+    {
+        source_site_error(
+            diagnostics,
+            "CRV224",
+            "arpeggio gate must be in (0, 1] and the resulting note length must be representable",
+            &arp.sites.gate,
+        );
+    }
+    if !(1..=4).contains(&arp.octaves) {
+        source_site_error(
+            diagnostics,
+            "CRV225",
+            "arpeggio octaves must be between 1 and 4",
+            &arp.sites.octaves,
+        );
+    }
+}
+
+fn validate_note_properties(
+    duration: MusicalTime,
+    velocity: f64,
+    event: &PatternEvent,
+    diagnostics: &mut Diagnostics,
+) {
+    if !duration.is_positive() {
+        source_site_error(
+            diagnostics,
+            "CRV063",
+            "note duration must be positive",
+            event.site(),
+        );
+    }
+    validate_velocity(velocity, event.site(), diagnostics);
 }
 
 fn validate_velocity(velocity: f64, site: &crate::model::ValueSite, diagnostics: &mut Diagnostics) {

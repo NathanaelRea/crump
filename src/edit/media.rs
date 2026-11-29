@@ -546,6 +546,7 @@ pub fn place_sample_occurrence(
         .iter()
         .find(|pattern| pattern.id == pattern_id)
         .ok_or_else(|| EditError::UnknownTarget(format!("Pattern `{pattern_id}`")))?;
+    super::require_concrete_pattern(pattern)?;
     if pattern.events.iter().any(
         |event| matches!(event, PatternEvent::Sample { id, .. } if id == placement.id.as_str()),
     ) {
@@ -1163,7 +1164,7 @@ pub fn set_hit_voice(
             voice_site,
             format!("{voice:?}").to_lowercase(),
         )),
-        PatternEvent::Note { .. } | PatternEvent::Sample { .. } => Err(EditError::WrongTargetKind(
+        _ => Err(EditError::WrongTargetKind(
             "this Event has no percussion voice".to_owned(),
         )),
     }

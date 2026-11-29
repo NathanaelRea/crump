@@ -280,7 +280,7 @@ pub(super) fn validate_tracks(
                     );
                 }
             }
-            if let Some((pattern, variation_transpose)) = resolved_pattern {
+            if let Some((pattern, variation_transpose, has_arpeggio)) = resolved_pattern {
                 instrument_clips.push((track.instrument.as_str(), clip, !pattern.locks.is_empty()));
                 for lock in &pattern.locks {
                     let target = ParameterTarget::Instrument {
@@ -324,36 +324,50 @@ pub(super) fn validate_tracks(
                         ),
                     }
                 }
-                for event in &pattern.events {
-                    if let PatternEvent::Note { pitch, .. } = event
-                        && !(0..=127).contains(
-                            &(i32::from(*pitch)
-                                + variation_transpose
-                                + i32::from(clip.transpose_semitones)),
-                        )
-                    {
-                        source_site_error(
-                            diagnostics,
-                            "CRV088",
-                            "Pattern Variation and Clip transpose move a note outside the MIDI pitch domain",
-                            event.site(),
-                        );
+                if !has_arpeggio {
+                    let transpose = variation_transpose + i32::from(clip.transpose_semitones);
+                    for event in &pattern.events {
+                        let outside = |pitch| !(0..=127).contains(&(i32::from(pitch) + transpose));
+                        let invalid = match event {
+                            PatternEvent::Note { pitch, .. } => outside(u16::from(*pitch)),
+                            PatternEvent::Chord {
+                                root,
+                                quality,
+                                inversion,
+                                ..
+                            } => quality.voiced_pitches(*root, *inversion).any(outside),
+                            _ => false,
+                        };
+                        if invalid {
+                            source_site_error(
+                                diagnostics,
+                                "CRV088",
+                                "Pattern Variation and Clip transpose move a note outside the MIDI pitch domain",
+                                event.site(),
+                            );
+                        }
                     }
                 }
             }
-            if let (Some(instrument), Some((pattern, _))) = (instrument, resolved_pattern) {
-                let has_notes = pattern
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, PatternEvent::Note { .. }));
-                let has_hits = pattern
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, PatternEvent::Hit { .. }));
-                let has_samples = pattern
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, PatternEvent::Sample { .. }));
+            if let (Some(instrument), Some((pattern, _, has_arpeggio))) =
+                (instrument, resolved_pattern)
+            {
+                let has_notes = pattern.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        PatternEvent::Note { .. } | PatternEvent::Chord { .. }
+                    )
+                });
+                let has_hits = !has_arpeggio
+                    && pattern
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, PatternEvent::Hit { .. }));
+                let has_samples = !has_arpeggio
+                    && pattern
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, PatternEvent::Sample { .. }));
                 if instrument.kind == InstrumentKind::Graph && (has_hits || has_samples) {
                     located_error(
                         diagnostics,
@@ -390,7 +404,7 @@ pub(super) fn validate_tracks(
                                 .collect::<BTreeSet<_>>()
                         })
                         .unwrap_or_default();
-                    for event in &pattern.events {
+                    for event in pattern.events.iter().filter(|_| has_samples) {
                         if let PatternEvent::Sample { mapping, .. } = event
                             && !mappings.contains(mapping.as_str())
                         {
@@ -439,15 +453,19 @@ pub(super) fn validate_tracks(
 fn resolve_pattern_source<'a>(
     mut pattern: &'a Pattern,
     patterns: &BTreeMap<&str, &'a Pattern>,
-) -> Option<(&'a Pattern, i32)> {
+) -> Option<(&'a Pattern, i32, bool)> {
     let mut transpose = 0i32;
+    let mut has_arpeggio = false;
     let mut seen = BTreeSet::new();
-    while let Some(variation) = &pattern.variation {
+    while let Some(source) = pattern.source_pattern() {
         if !seen.insert(pattern.id.as_str()) {
             return None;
         }
-        transpose = transpose.checked_add(i32::from(variation.transpose_semitones))?;
-        pattern = patterns.get(variation.source.as_str()).copied()?;
+        if let Some(variation) = &pattern.variation {
+            transpose = transpose.checked_add(i32::from(variation.transpose_semitones))?;
+        }
+        has_arpeggio |= pattern.arpeggio.is_some();
+        pattern = patterns.get(source).copied()?;
     }
-    Some((pattern, transpose))
+    Some((pattern, transpose, has_arpeggio))
 }

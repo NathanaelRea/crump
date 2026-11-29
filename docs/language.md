@@ -599,6 +599,7 @@ pattern groove 1bar {
   lock open at 0beat parameter cutoff value 3200hz
   lock close at 2beat parameter cutoff value 900hz
   note 0beat C4 1/2beat 0.8
+  chord 2beat A3 min7 1beat 0.7 inversion 1
   hit 1beat snare 0.75
   sample breath 2beat mapping phrase duration 1beat start 8400 end 22800 gain -3db pan 0.15 fade 32 64 velocity 0.9 direction reverse loop 9600 21600 crossfade 128
 }
@@ -607,6 +608,47 @@ pattern groove 1bar {
 A note has onset, scientific pitch (`C4`, `F#3`, `Bb2`), positive duration, and velocity in `[0, 1]`. A hit has onset, stock voice, and velocity. A sample occurrence has a durable Pattern-local ID, sampler mapping, positive timeline duration, half-open original-source region, gain, pan, source-edge fades, and velocity. Optional `direction` and `loop ... crossfade ...` suffixes override the mapping for that occurrence; omission inherits it. Its region is non-destructive: the Project asset bytes never change. Source order is presentation only; runtime ordering is normalized deterministically by frame and semantic Event identity.
 
 Checked operations `edit sample-direction`, `edit sample-loop`, and `edit sample-loop-clear` preserve exact source structure and publish through the same Production View path as gain, pan, trim, slip, split, and placement. Reverse changes traversal only. Slip changes a fixed sample offset and moves an occurrence-local loop by the same exact source-frame delta. Splitting through a local loop is rejected rather than silently changing playback.
+
+### Chord Events
+
+Inside a concrete Pattern, use `chord ONSET ROOT QUALITY DURATION VELOCITY [inversion N]`.
+
+```crump
+pattern chords 1bar {
+  chord 0beat C4 maj7 1beat 0.8
+  chord 2beat A3 min7 1beat 0.7 inversion 1
+}
+```
+
+| Quality | Description | Semitones above root |
+| --- | --- | --- |
+| `maj` | Major | 0, 4, 7 |
+| `min` | Minor | 0, 3, 7 |
+| `dim` | Diminished | 0, 3, 6 |
+| `aug` | Augmented | 0, 4, 8 |
+| `sus2` | Suspended second | 0, 2, 7 |
+| `sus4` | Suspended fourth | 0, 5, 7 |
+| `7` | Dominant seventh | 0, 4, 7, 10 |
+| `maj7` | Major seventh | 0, 4, 7, 11 |
+| `min7` | Minor seventh | 0, 3, 7, 10 |
+| `dim7` | Diminished seventh | 0, 3, 6, 9 |
+| `m7b5` | Half-diminished seventh | 0, 3, 6, 10 |
+| `min_maj7` | Minor-major seventh | 0, 3, 7, 11 |
+| `6` | Major sixth | 0, 4, 7, 9 |
+| `min6` | Minor sixth | 0, 3, 7, 9 |
+| `9` | Dominant ninth | 0, 4, 7, 10, 14 |
+| `maj9` | Major ninth | 0, 4, 7, 11, 14 |
+| `min9` | Minor ninth | 0, 3, 7, 10, 14 |
+| `add9` | Major triad with added ninth | 0, 4, 7, 14 |
+| `power` | Root and perfect fifth | 0, 7 |
+
+The numeric qualities are fixed tokens in the quality position. Inversion defaults to zero and must be less than the tone count. Inversion `N` raises the first `N` intervals in the table by exactly one octave. Every resulting pitch must be in C-1 through G9 (MIDI 0–127). The onset must be inside the Pattern's half-open span, the duration must be positive, and the velocity must be in `[0, 1]`. A chord can sustain beyond the Pattern span under the same rules as a Note.
+
+Compilation expands the tones into simultaneous Notes with a shared onset, duration, and velocity. The chord's semantic content and duplicate ordinal, plus each tone's interval index, give the notes distinct identities. Variations can transform them individually, and Variation and Groove probability can omit individual tones. Reordering source lines leaves these identities and the results unchanged.
+
+The Event Grid draws every tone and selects them together as a single Chord Event. Moving, resizing, changing velocity, or deleting acts on the whole chord. The checked `edit event-time`, `edit note-duration`, and `edit event-velocity` commands use the authored Event index and edit the corresponding shared literal. Edit root, quality, and inversion in source. `crump --json inspect` lists the authored Event with `kind: "chord"`, MIDI `root`, `quality`, and `inversion`.
+
+### Pattern Variations
 
 A Pattern Variation retains procedural lineage instead of copying flattened Events:
 
@@ -621,9 +663,40 @@ pattern answer 1bar from groove {
 }
 ```
 
-Every directive is required. Source and derived spans must match, lineage must be acyclic, rotation lies inside the half-open span, transposition is whole-semitone, velocity scales into `[0, 1]`, and probability lies in `[0, 1]`. Reverse and rotation transform onsets; transpose affects notes; velocity affects every Event kind. Probability uses canonical semantic Event identity, so reordering source lines does not change inclusion. Variations may chain. Compilation recursively materializes them once off the realtime callback while the authored model and Event Grid retain the lineage. Inherited Parameter-lock times follow reverse and rotation, but Event probability never removes locks.
+Every directive is required. Source and derived spans must match, lineage must be acyclic, rotation lies inside the half-open span, transposition is whole-semitone, velocity scales into `[0, 1]`, and probability lies in `[0, 1]`. Reverse and rotation transform onsets; transpose affects notes; velocity affects every Event kind. Probability uses canonical semantic Event identity, so reordering source lines does not change inclusion. Variations may chain. Compilation materializes each lineage member once per schedule build, off the realtime callback. The Event Grid previews the result with its lineage and keeps the generated Events read-only. Inherited Parameter-lock times follow reverse and rotation, but Event probability never removes locks.
 
-A Parameter lock is a physical-unit step override for the consuming Track's assigned Instrument Parameter. Its onset lies inside the Pattern span, the key must resolve to a topology-stable `automatable` Parameter, and the value must match that Parameter's unit and domain. Runtime lanes retain durable Track ownership: a lock changes only that Track's voices and shared tail, never another Track that references the same Instrument. A lock takes precedence over Song Automation, then routed Modulation remains additive. It follows source offset, looping, and Variation timing and resets at the Clip end. To keep precedence unambiguous, Clips that share one Instrument may not overlap when either contains locks.
+### Arpeggio Patterns
+
+Use `pattern NAME SPAN arp SOURCE` with a directive block. As with Pattern Variations, every directive is required exactly once so the timing, traversal, and seed are explicit even in nonrandom modes.
+
+```crump
+pattern rolling 1bar arp chords {
+  mode up
+  rate 1/16beat
+  gate 0.5
+  octaves 1
+  seed 7
+}
+```
+
+The rate is a positive musical duration. The grid starts at zero with steps at `0, rate, 2 * rate, …` strictly inside the Pattern span, up to 16,384 steps. At a step, a source Note is held from its onset inclusive to its end exclusive. Chord tones count as Notes. Hits and sample occurrences are ignored. The emitted Note uses the selected Note's velocity and a duration of `gate * rate`. The gate is an exact ratio in `(0, 1]` written as a decimal or fraction, such as `0.5` or `1/2`.
+
+`octaves` counts the source register and the additional copies above it. It accepts 1 through 4, with successive copies raised by 12 semitones. All octave copies of Notes held at a step must fit in the MIDI pitch range. Each held Note contributes its own candidate, including when pitches coincide.
+
+| Mode | Selection order |
+| --- | --- |
+| `up` | Lowest to highest pitch, then wrap |
+| `down` | Highest to lowest pitch, then wrap |
+| `up_down` | Lowest to highest and back, with each endpoint played once per turn |
+| `down_up` | Highest to lowest and back, with each endpoint played once per turn |
+| `as_played` | Source onset order in each octave layer, from the source register upward |
+| `random` | A seeded choice at every sounding grid step, with repeats allowed |
+
+Pitch-order ties use earlier source onset, then stable Event identity. In `as_played`, simultaneous onsets use lower pitch first, then stable Event identity. Changing a held set updates the ordered candidates at the current traversal position. An empty grid step emits nothing and resets traversal, so the next sounding step begins at the start of the order. Random uses the Project seed, arpeggio seed, Pattern ID, and absolute grid step to select from a canonically ordered held set. The same Pattern materializes the same choices wherever it is placed or looped.
+
+An Arpeggio Pattern must match its source span and can use any concrete, Variation, or Arpeggio Pattern as its source. Variations may also use Arpeggio Patterns. Cycles are invalid across both forms of lineage. Parameter Locks are inherited at their source times, including on steps that emit no Note. As with Variations, materialization is off the realtime callback and the Event Grid shows the derived result read-only. Edit the block in source. `crump --json inspect` reports the `arpeggio` configuration and its source Pattern under the authored Pattern.
+
+A Parameter lock is a physical-unit step override for the consuming Track's assigned Instrument Parameter. Its onset lies inside the Pattern span, the key must resolve to a topology-stable `automatable` Parameter, and the value must match that Parameter's unit and domain. Runtime lanes retain durable Track ownership: a lock changes only that Track's voices and shared tail, never another Track that references the same Instrument. A lock takes precedence over Song Automation, then routed Modulation remains additive. It follows source offset, looping, and Variation timing, passes through Arpeggio Patterns at its inherited onset, and resets at the Clip end. To keep precedence unambiguous, Clips that share one Instrument may not overlap when either contains locks.
 
 Tracks assign one Instrument and begin with backward-compatible level/balance values. Their bodies may add an explicit panner, ordered processors, Sends, Mute, main output, and Clips:
 

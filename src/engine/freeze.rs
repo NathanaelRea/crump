@@ -599,9 +599,9 @@ impl<'a> Kept<'a> {
             let count = patterns.len();
             for pattern in &song.patterns {
                 if patterns.contains(pattern.id.as_str())
-                    && let Some(variation) = &pattern.variation
+                    && let Some(source) = pattern.source_pattern()
                 {
-                    patterns.insert(variation.source.as_str());
+                    patterns.insert(source);
                 }
             }
             if count == patterns.len() {
