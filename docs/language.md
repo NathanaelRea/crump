@@ -683,7 +683,35 @@ locator chorus "Chorus" at 9bar
 
 A Locator is a Song-wide durable ID, human-facing label, and exact time in `0…end`. Locators name navigation and audition boundaries and can be supplied to checked CLI time operands; moving one does not implicitly move Clips or Automation.
 
-Native processor kinds are `utility`, `eq`, `compressor`, `gate`, `delay`, `reverb`, `convolution`, `saturation`, `modulation_delay`, `crusher`, `stutter`, `limiter`, and the testing/compensation `latency` kind. A processor may declare `bypass true|false`, `setting KEY VALUE`, and deterministic `latency FRAMES`; `compressor` and `gate` may each declare at most one `sidechain input NAME`. Omitted bypass is exactly `false`. Durable bypass is a source-backed, automatable step Parameter at `processor/ID/bypass`; a checked edit inserts the directive when absent. It affects playback and rendering identically, switches at the exact authored step frame, preserves complete output latency through an aligned dry path, and continues running wet state silently so tails and detector state survive re-enable. Monitoring-only transient bypass uses the same stable ID and a fixed 64-frame click guard, but is not source or render state. The compressor is linked stereo and feed-forward: `peak` detects the larger absolute channel, `rms` detects the instantaneous stereo RMS, and a deterministic one-pole amplitude envelope applies the authored attack/release before the threshold/ratio/soft-knee curve. An external sidechain replaces program Audio only as the detector source; makeup applies to the compressed wet path before the exact parallel `mix`. Every declared sidechain input requires exactly one route, and every sidechain route targets exactly one declared `processor/ID/INPUT`; disconnected declarations and undeclared destinations are rejected by both validation and compilation.
+Native processor kinds are `utility`, `eq`, `compressor`, `gate`, `transient_shaper`, `delay`, `reverb`, `convolution`, `saturation`, `modulation_delay`, `crusher`, `stutter`, `limiter`, and the testing/compensation `latency` kind. A processor may declare `bypass true|false`, `setting KEY VALUE`, and deterministic `latency FRAMES`; `compressor` and `gate` may each declare at most one `sidechain input NAME`. Omitted bypass is exactly `false`. Durable bypass is a source-backed, automatable step Parameter at `processor/ID/bypass`; a checked edit inserts the directive when absent. It affects playback and rendering identically, switches at the exact authored step frame, preserves complete output latency through an aligned dry path, and continues running wet state silently so tails and detector state survive re-enable. Monitoring-only transient bypass uses the same stable ID and a fixed 64-frame click guard, but is not source or render state. The compressor is linked stereo and feed-forward: `peak` detects the larger absolute channel, `rms` detects the instantaneous stereo RMS, and a deterministic one-pole amplitude envelope applies the authored attack/release before the threshold/ratio/soft-knee curve. An external sidechain replaces program Audio only as the detector source; makeup applies to the compressed wet path before the exact parallel `mix`. Every declared sidechain input requires exactly one route, and every sidechain route targets exactly one declared `processor/ID/INPUT`; disconnected declarations and undeclared destinations are rejected by both validation and compilation.
+
+### Transient Shaper
+
+`transient_shaper` (alias `transient`) is a native insert for Track, Group, Return, Master, and Instrument post-processing chains.
+
+```crump
+processor drum_punch transient_shaper {
+  setting attack 8db
+  setting sustain -6db
+  setting fast 1ms
+  setting slow 50ms
+  setting mix 75%
+  setting output -2db
+}
+```
+
+| Setting | Domain | Default | Meaning |
+| --- | --- | --- | --- |
+| `attack` | −24 to +24 dB | 0 dB | Gain amount when the fast envelope leads |
+| `sustain` | −24 to +24 dB | 0 dB | Gain amount when the slow envelope leads |
+| `fast` | 0.1–10 ms | 1 ms | Fast one-pole follower time constant |
+| `slow` | 20–200 ms | 50 ms | Slow one-pole follower time constant |
+| `mix` | 0–1 | 1 | Linear dry/wet blend |
+| `output` | −24 to +24 dB | 0 dB | Post-mix output gain |
+
+Both followers track the larger absolute channel value each frame. Their signed difference divided by the larger envelope weights the corresponding gain amount in dB, so the response follows the shape of the signal independently of its input level. One gain applies to both channels. The final linear gain, including mix and output trim, uses 1 ms smoothing. With attack, sustain, and output at their 0 dB defaults, the processor passes samples through bit for bit. Automation back to these values returns to unity through the same smoothing.
+
+The processor has zero intrinsic latency and uses current and past samples. Its detectors and gain keep running during bypass. Silent input produces silent output, so inspection reports no processor tail. Explicit numeric settings are continuous Automation and Modulation targets.
 
 ### Convolution reverb
 

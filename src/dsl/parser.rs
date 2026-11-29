@@ -3548,7 +3548,7 @@ impl Parser<'_> {
         if statement.tokens.len() != 3 {
             self.error_at(
                 "CRP220",
-                "processor syntax is `processor id utility|eq|compressor|gate|delay|reverb|saturation|modulation_delay|crusher|stutter|limiter|latency {`",
+                "processor syntax is `processor id utility|eq|compressor|gate|transient_shaper|delay|reverb|convolution|saturation|modulation_delay|crusher|stutter|limiter|latency {`",
                 statement,
             );
             return None;
