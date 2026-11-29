@@ -20,6 +20,10 @@ pub(crate) const MAX_RUNTIME_TRACKS: usize = 32;
 pub(crate) const MAX_TRACK_SCHEDULE_EVENTS: usize = 32_768;
 pub(crate) const MAX_PROJECT_SCHEDULE_EVENTS: usize = 65_536;
 pub(crate) const MAX_EVENTS_AT_ONE_FRAME: usize = 256;
+/// Upper bound on Pattern Events retained while materializing Chords, Variations, and
+/// Arpeggios, summed over every Pattern in the Project including unused and intermediate
+/// lineage members. It is charged before each Pattern's expansion allocates.
+pub(crate) const MAX_MATERIALIZED_PATTERN_EVENTS: usize = 2 * MAX_PROJECT_SCHEDULE_EVENTS;
 
 /// Runtime events for one Track, sorted by deterministic sample-time order.
 #[derive(Debug, Clone)]
@@ -675,8 +679,15 @@ fn materialize_patterns(
         .map(|pattern| (pattern.id.as_str(), pattern))
         .collect::<BTreeMap<_, _>>();
     let mut materialized = BTreeMap::new();
+    let mut budget = MAX_MATERIALIZED_PATTERN_EVENTS;
     for pattern in &project.song.patterns {
-        materialize_pattern(project, &pattern.id, &authored, &mut materialized)?;
+        materialize_pattern(
+            project,
+            &pattern.id,
+            &authored,
+            &mut materialized,
+            &mut budget,
+        )?;
     }
     Ok(materialized)
 }
@@ -692,7 +703,8 @@ pub(crate) fn materialized_pattern_preview(project: &Project, id: &str) -> Optio
         .collect::<BTreeMap<_, _>>();
     let pattern = *authored.get(id)?;
     let mut materialized = BTreeMap::new();
-    materialize_pattern(project, id, &authored, &mut materialized).ok()?;
+    let mut budget = MAX_MATERIALIZED_PATTERN_EVENTS;
+    materialize_pattern(project, id, &authored, &mut materialized, &mut budget).ok()?;
     let materialized = materialized.remove(id)?;
     Some(Pattern {
         events: materialized
@@ -710,6 +722,7 @@ fn materialize_pattern(
     id: &str,
     authored: &BTreeMap<&str, &Pattern>,
     materialized: &mut BTreeMap<String, MaterializedPattern>,
+    budget: &mut usize,
 ) -> Result<(), EngineError> {
     let mut lineage = Vec::new();
     let mut visiting = BTreeSet::new();
@@ -732,6 +745,7 @@ fn materialize_pattern(
     }
     for pattern in lineage.into_iter().rev() {
         let id = &pattern.id;
+        charge_materialization_budget(pattern, materialized, budget)?;
         let events = if let Some(source) = pattern.source_pattern() {
             let source_pattern = &materialized[source];
             if source_pattern.span != pattern.span {
@@ -774,6 +788,42 @@ fn materialize_pattern(
             },
         );
     }
+    Ok(())
+}
+
+/// Reserves the most Events `pattern` can produce, failing before its expansion allocates.
+fn charge_materialization_budget(
+    pattern: &Pattern,
+    materialized: &BTreeMap<String, MaterializedPattern>,
+    budget: &mut usize,
+) -> Result<(), EngineError> {
+    let bound = if let Some(source) = pattern.source_pattern() {
+        let source_events = materialized
+            .get(source)
+            .map_or(0, |source| source.events.len());
+        match &pattern.arpeggio {
+            // An Arpeggio emits at most one Note per step; invalid step counts fail later.
+            Some(arpeggio) => usize::try_from(arpeggio.step_count(pattern.span).unwrap_or(0))
+                .unwrap_or(usize::MAX),
+            None => source_events,
+        }
+    } else {
+        pattern
+            .events
+            .iter()
+            .map(|event| match event {
+                PatternEvent::Chord { quality, .. } => quality.intervals().len(),
+                _ => 1,
+            })
+            .sum()
+    };
+    *budget = budget.checked_sub(bound).ok_or_else(|| {
+        EngineError::Compile(format!(
+            "Pattern `{}` exceeds the {MAX_MATERIALIZED_PATTERN_EVENTS}-Event Project \
+             materialization maximum for Chords, Variations, and Arpeggios",
+            pattern.id
+        ))
+    })?;
     Ok(())
 }
 

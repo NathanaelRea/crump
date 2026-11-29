@@ -474,3 +474,34 @@ fn mixed_arpeggio_and_variation_cycles_are_rejected() {
         assert!(materialize_patterns(&project).is_err());
     }
 }
+
+#[test]
+fn unused_arpeggios_share_one_project_materialization_budget() {
+    // Each densest Arpeggio retains its full step count, so the Project budget admits
+    // at most this many before the next one is rejected ahead of its allocation.
+    let admitted = super::super::MAX_MATERIALIZED_PATTERN_EVENTS
+        / usize::try_from(crate::model::ArpeggioPattern::MAX_STEPS).unwrap();
+    let arps = |count: usize| {
+        (0..count)
+            .map(|index| {
+                arp("melody", "up", "1/4096beat", "1", 1, 7)
+                    .replace("pattern rolling", &format!("pattern rolling{index}"))
+            })
+            .collect::<String>()
+    };
+    let project = parse(&source(CHORD, &arps(admitted + 1), "melody"));
+    let error = materialize_patterns(&project).unwrap_err();
+    assert!(
+        error.to_string().contains("materialization maximum"),
+        "{error}"
+    );
+    assert!(
+        validate_project(&project)
+            .as_slice()
+            .iter()
+            .any(|diagnostic| diagnostic.code == "CRV091"),
+    );
+
+    // One fewer leaves room for the fixture's concrete Patterns.
+    assert!(materialize_patterns(&parse(&source(CHORD, &arps(admitted - 1), "melody"))).is_ok());
+}
