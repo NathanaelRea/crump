@@ -1,15 +1,26 @@
 //! Persistent append-only Project History and Active Revision recovery.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+    },
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    process::{Command, Stdio},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use fs2::FileExt;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -31,8 +42,48 @@ use crate::{
 
 const HISTORY_SCHEMA: u32 = 1;
 const METADATA_DIR: &str = ".crump";
-const STATE_FILE: &str = "state.json";
-const SOURCE_TRANSACTION_FILE: &str = "source-transaction.json";
+const SCHEMA: &str = "
+BEGIN;
+CREATE TABLE trees (
+    id INTEGER PRIMARY KEY,
+    revision TEXT NOT NULL UNIQUE
+);
+CREATE TABLE tree_files (
+    tree_id INTEGER NOT NULL REFERENCES trees(id),
+    path BLOB NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'media')),
+    sha256 TEXT NOT NULL,
+    byte_len INTEGER NOT NULL CHECK(byte_len >= 0),
+    PRIMARY KEY(tree_id, path)
+);
+CREATE TABLE entries (
+    id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND 999999999999),
+    tree_id INTEGER NOT NULL REFERENCES trees(id),
+    parent INTEGER REFERENCES entries(id) CHECK(parent < id),
+    restored_from INTEGER REFERENCES entries(id) CHECK(restored_from < id),
+    origin_kind TEXT NOT NULL CHECK(origin_kind IN ('human', 'agent', 'system')),
+    origin_name TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    explanation TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    git_head TEXT,
+    git_branch TEXT
+);
+CREATE TABLE active (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    entry_id INTEGER NOT NULL REFERENCES entries(id)
+);
+CREATE TABLE store_binding (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    project_root BLOB NOT NULL
+);
+CREATE TABLE source_transaction (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    journal BLOB NOT NULL
+);
+PRAGMA user_version = 1;
+COMMIT;
+";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The actor responsible for a Project History Entry.
@@ -140,8 +191,152 @@ pub struct HistoryEntry {
     /// Earlier entry selected by History Restore.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restored_from: Option<String>,
+    /// Full Git commit at publication.
+    pub git_head: Option<String>,
+    /// Git branch at publication, if attached.
+    pub git_branch: Option<String>,
+    /// Incoming Git range and locally available commits, computed on read.
+    pub git_transition: Option<GitTransition>,
     /// Exact source-file change summary.
     pub changes: Vec<SourceChange>,
+}
+
+/// Git context change between two entries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitTransition {
+    /// Parent entry's full commit SHA.
+    pub from: String,
+    /// Entry's full commit SHA.
+    pub to: String,
+    /// Most recent commits touching the Project, capped at 20.
+    pub commits: Vec<GitCommit>,
+    /// Whether the commit list reached its limit and more commits exist.
+    pub truncated: bool,
+}
+
+/// One incoming Git commit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitCommit {
+    /// Abbreviated commit SHA.
+    pub short_sha: String,
+    /// Commit author name.
+    pub author: String,
+    /// Commit subject.
+    pub subject: String,
+}
+
+fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take().expect("piped Git stdout");
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.take(256 * 1024).read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() && reader.is_finished() => {
+                let bytes = reader.join().ok()?.ok()?;
+                return (bytes.len() < 256 * 1024).then(|| {
+                    String::from_utf8_lossy(&bytes)
+                        .trim_end_matches('\n')
+                        .to_owned()
+                });
+            }
+            Ok(Some(status)) if !status.success() => return None,
+            Ok(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn git_head(root: &Path) -> Option<String> {
+    if git(root, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
+        return None;
+    }
+    git(root, &["rev-parse", "HEAD"]).filter(|sha| valid_git_sha(sha))
+}
+
+fn valid_git_sha(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn git_transition(root: &Path, from: Option<&str>, to: Option<&str>) -> Option<GitTransition> {
+    let (from, to) = (from?, to?);
+    if from == to || !valid_git_sha(from) || !valid_git_sha(to) {
+        return None;
+    }
+    // A range between two fixed commits never changes, so successful lookups are
+    // memoized: every workspace History reload would otherwise spawn one `git log`
+    // per transition in the whole history.
+    type TransitionCache = Mutex<HashMap<(PathBuf, String, String), GitTransition>>;
+    static CACHE: OnceLock<TransitionCache> = OnceLock::new();
+    let key = (root.to_owned(), from.to_owned(), to.to_owned());
+    let cache = CACHE.get_or_init(Mutex::default);
+    if let Some(hit) = cache.lock().ok().and_then(|cache| cache.get(&key).cloned()) {
+        return Some(hit);
+    }
+    let range = format!("{from}..{to}");
+    let log = git(
+        root,
+        &[
+            "--no-pager",
+            "log",
+            "--no-show-signature",
+            "-z",
+            "-21",
+            "--format=%h%x00%an%x00%s",
+            &range,
+            "--",
+            ".",
+        ],
+    );
+    let resolved = log.is_some();
+    let mut commits: Vec<_> = log
+        .map(|output| {
+            let fields: Vec<_> = output.split_terminator('\0').collect();
+            fields
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|fields| GitCommit {
+                    short_sha: fields[0].to_owned(),
+                    author: fields[1].to_owned(),
+                    subject: fields[2].to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let truncated = commits.len() > 20;
+    commits.truncate(20);
+    let transition = GitTransition {
+        from: from.to_owned(),
+        to: to.to_owned(),
+        commits,
+        truncated,
+    };
+    // Unresolved ranges (commits not fetched yet, timeout) are retried next time.
+    if resolved && let Ok(mut cache) = cache.lock() {
+        cache.insert(key, transition.clone());
+    }
+    Some(transition)
 }
 
 /// One file-level transition in a History Entry.
@@ -190,23 +385,26 @@ struct SnapshotAsset {
     byte_len: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SourceSnapshot {
     schema_version: u32,
     revision: RevisionId,
     sources: BTreeMap<PathBuf, String>,
-    #[serde(default)]
     assets: BTreeMap<PathBuf, SnapshotAsset>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
+struct SnapshotManifest {
+    revision: RevisionId,
+    sources: BTreeMap<PathBuf, SnapshotAsset>,
+    assets: BTreeMap<PathBuf, SnapshotAsset>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct SourceTransaction {
-    schema_version: u32,
     previous_active_entry: Option<String>,
-    before: SourceSnapshot,
-    after: SourceSnapshot,
-    #[serde(default)]
-    before_asset_files: Option<BTreeMap<PathBuf, SnapshotAsset>>,
+    before: SnapshotManifest,
+    after: SnapshotManifest,
+    before_asset_files: BTreeMap<PathBuf, SnapshotAsset>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -224,6 +422,7 @@ struct SourceTransactionContext<'a> {
 pub struct HistoryStore {
     root: PathBuf,
     metadata: PathBuf,
+    db: Connection,
     _lock: File,
 }
 
@@ -234,35 +433,33 @@ impl HistoryStore {
             path: root.as_ref().to_path_buf(),
             source,
         })?;
-        let metadata = root.join(METADATA_DIR);
-        fs::create_dir_all(metadata.join("history/entries")).map_err(|source| {
-            HistoryError::Io {
-                path: metadata.clone(),
-                source,
+        let metadata = history_directory(&root);
+        Self::open_at(root, metadata)
+    }
+
+    fn open_at(root: PathBuf, metadata: PathBuf) -> Result<Self, HistoryError> {
+        let default = root.join(METADATA_DIR);
+        if !metadata.is_absolute() {
+            return Err(HistoryError::Corrupt(
+                "CRUMP_HISTORY_DIR must be absolute".into(),
+            ));
+        }
+        for directory in [&default, &metadata] {
+            if directory.join("history/snapshots").is_dir() {
+                return Err(HistoryError::Corrupt(format!(
+                    "legacy history layout. Delete `{}` to initialize a new store",
+                    directory.display()
+                )));
             }
-        })?;
-        fs::create_dir_all(metadata.join("history/snapshots")).map_err(|source| {
-            HistoryError::Io {
-                path: metadata.clone(),
-                source,
-            }
-        })?;
-        fs::create_dir_all(metadata.join("history/committed")).map_err(|source| {
-            HistoryError::Io {
-                path: metadata.clone(),
-                source,
-            }
-        })?;
-        fs::create_dir_all(metadata.join("history/assets")).map_err(|source| HistoryError::Io {
-            path: metadata.clone(),
-            source,
-        })?;
+        }
+        create_owned_directory(&metadata)?;
         let lock_path = metadata.join("lock");
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(&lock_path)
             .map_err(|source| HistoryError::Io {
                 path: lock_path,
@@ -272,35 +469,91 @@ impl HistoryStore {
             path: metadata.join("lock"),
             source,
         })?;
+        let ignore = metadata.join(".gitignore");
+        ensure_storage_type(&ignore, |kind| kind.is_file())?;
+        match fs::read(&ignore) {
+            Ok(bytes) if bytes == b"*\n" => {}
+            Ok(_) => {
+                return Err(HistoryError::Corrupt(format!(
+                    "history directory {} already has a different .gitignore",
+                    metadata.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                write_atomic(&ignore, b"*\n")?;
+            }
+            Err(source) => {
+                return Err(HistoryError::Io {
+                    path: ignore,
+                    source,
+                });
+            }
+        }
+        create_owned_directory(&metadata.join("objects"))?;
+        let db_path = metadata.join("history.db");
+        for path in [
+            &db_path,
+            &metadata.join("history.db-wal"),
+            &metadata.join("history.db-shm"),
+        ] {
+            ensure_storage_type(path, |kind| kind.is_file())?;
+        }
+        let db = Connection::open(db_path)?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
+        )?;
+        let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match version {
+            0 => db.execute_batch(SCHEMA)?,
+            HISTORY_SCHEMA => {}
+            _ => {
+                return Err(HistoryError::Corrupt(format!(
+                    "unsupported database schema {version}"
+                )));
+            }
+        }
+        if metadata != default {
+            bind_override_store(&db, &root, &metadata)?;
+        }
+        sync_directory(&metadata)?;
+        if let Some(parent) = metadata.parent() {
+            sync_directory(parent)?;
+        }
         let store = Self {
             root,
             metadata,
+            db,
             _lock: lock,
         };
-        store.remove_metadata_temporary_files()?;
-        store.recover_uncommitted_state()?;
         store.recover_source_transaction()?;
         Ok(store)
     }
 
+    pub(crate) fn storage_directory(&self) -> &Path {
+        &self.metadata
+    }
+
     /// Returns the current Active Revision pointer.
     ///
-    /// This validates committed entry and snapshot metadata. Exact historical
-    /// asset bytes are verified only when an operation consumes the snapshot.
+    /// This reads committed metadata. Snapshot consumers verify exact object bytes.
     pub fn active_state(&self) -> Result<Option<ActiveState>, HistoryError> {
-        let state: Option<ActiveState> = read_json_optional(&self.metadata.join(STATE_FILE))?;
-        let Some(state) = state else {
-            return Ok(None);
-        };
-        validate_state_identity(&state)?;
-        let entry = self.entry_metadata(&state.active_entry)?;
-        if entry.revision != state.active_revision {
-            return Err(HistoryError::Corrupt(format!(
-                "Active state revision {} does not match entry {} revision {}",
-                state.active_revision, state.active_entry, entry.revision
-            )));
-        }
-        Ok(Some(state))
+        let id: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT entry_id FROM active WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        id.map(|id| {
+            let entry = self.entry_metadata(&format!("{id:012}"))?;
+            Ok(ActiveState {
+                schema_version: HISTORY_SCHEMA,
+                active_entry: entry.id,
+                active_revision: entry.revision,
+            })
+        })
+        .transpose()
     }
 
     /// Loads the exact Active Revision independently of current Candidate files.
@@ -308,7 +561,7 @@ impl HistoryStore {
         let Some(state) = self.active_state()? else {
             return Ok(None);
         };
-        let snapshot = self.snapshot_metadata(&state.active_revision)?;
+        let snapshot = self.snapshot_sources(&state.active_revision)?;
         let asset_bytes = self.snapshot_asset_bytes(&snapshot)?;
         let bundle =
             load_project_sources_with_assets(self.root.clone(), snapshot.sources, &asset_bytes);
@@ -337,20 +590,61 @@ impl HistoryStore {
         self.publish_inner(bundle, publication)
     }
 
-    /// Lists every committed entry in sequence order.
-    ///
-    /// Listing verifies entry and snapshot metadata without rereading immutable
-    /// content-addressed asset blobs for every historical entry.
+    /// Lists every committed entry with its on-demand source changes.
     pub fn list(&self) -> Result<Vec<HistoryEntry>, HistoryError> {
-        let mut ids = committed_ids(&self.metadata)?;
-        ids.sort();
-        ids.into_iter().map(|id| self.entry_metadata(&id)).collect()
+        let mut statement = self.db.prepare("SELECT id FROM entries ORDER BY id")?;
+        let mut previous = None;
+        let mut previous_head = None;
+        statement
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .map(|id| {
+                let mut entry = self.entry_metadata(&format!("{:012}", id?))?;
+                let after = self.snapshot_sources(&entry.revision)?;
+                if entry.parent
+                    != previous
+                        .as_ref()
+                        .map(|(id, _): &(String, SourceSnapshot)| id.clone())
+                {
+                    return Err(HistoryError::Corrupt(format!(
+                        "invalid parent for entry {}",
+                        entry.id
+                    )));
+                }
+                entry.changes =
+                    summarize_changes(previous.as_ref().map(|(_, snapshot)| snapshot), &after);
+                entry.git_transition = git_transition(
+                    &self.root,
+                    previous_head.as_deref(),
+                    entry.git_head.as_deref(),
+                );
+                previous_head.clone_from(&entry.git_head);
+                previous = Some((entry.id.clone(), after));
+                Ok(entry)
+            })
+            .collect()
     }
 
-    /// Reads one committed entry and verifies its referenced asset blobs.
+    /// Reads one committed entry and verifies its referenced objects.
     pub fn entry(&self, id: &str) -> Result<HistoryEntry, HistoryError> {
-        let entry = self.entry_metadata(id)?;
-        self.snapshot(&entry.revision)?;
+        let mut entry = self.entry_metadata(id)?;
+        let after = self.snapshot(&entry.revision)?;
+        let parent = entry
+            .parent
+            .as_ref()
+            .map(|id| self.entry_metadata(id))
+            .transpose()?;
+        let before = parent
+            .as_ref()
+            .map(|parent| self.snapshot_sources(&parent.revision))
+            .transpose()?;
+        entry.changes = summarize_changes(before.as_ref(), &after);
+        entry.git_transition = git_transition(
+            &self.root,
+            parent
+                .as_ref()
+                .and_then(|parent| parent.git_head.as_deref()),
+            entry.git_head.as_deref(),
+        );
         Ok(entry)
     }
 
@@ -358,38 +652,115 @@ impl HistoryStore {
         if !valid_entry_id(id) {
             return Err(HistoryError::UnknownEntry(id.to_owned()));
         }
-        let marker = self.commit_path(id);
-        match fs::read(&marker) {
-            Ok(bytes) if bytes == b"committed\n" => {}
-            Ok(_) => {
-                return Err(HistoryError::Corrupt(format!(
-                    "history marker `{id}` has invalid content"
-                )));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(HistoryError::UnknownEntry(id.to_owned()));
-            }
-            Err(source) => {
-                return Err(HistoryError::Io {
-                    path: marker,
-                    source,
-                });
-            }
-        }
-        let entry: HistoryEntry = read_json(&self.entry_path(id))?;
+        let entry = self
+            .db
+            .query_row(
+                "SELECT e.id, t.revision, e.created_at, e.origin_kind, e.origin_name,
+                    e.summary, e.explanation, e.parent, e.restored_from, e.git_head, e.git_branch
+             FROM entries e JOIN trees t ON t.id = e.tree_id WHERE e.id = ?",
+                [id.parse::<i64>().expect("canonical entry id")],
+                |row| {
+                    let kind: String = row.get(3)?;
+                    let kind = match kind.as_str() {
+                        "human" => OriginKind::Human,
+                        "agent" => OriginKind::Agent,
+                        "system" => OriginKind::System,
+                        _ => return Err(rusqlite::Error::InvalidQuery),
+                    };
+                    Ok(HistoryEntry {
+                        schema_version: HISTORY_SCHEMA,
+                        id: id.to_owned(),
+                        sequence: row.get::<_, i64>(0)? as u64,
+                        revision: RevisionId(row.get(1)?),
+                        created_at: row.get(2)?,
+                        origin: ChangeOrigin {
+                            kind,
+                            name: row.get(4)?,
+                        },
+                        summary: row.get(5)?,
+                        explanation: row.get(6)?,
+                        parent: row.get::<_, Option<i64>>(7)?.map(|id| format!("{id:012}")),
+                        restored_from: row.get::<_, Option<i64>>(8)?.map(|id| format!("{id:012}")),
+                        git_head: row.get(9)?,
+                        git_branch: row.get(10)?,
+                        git_transition: None,
+                        changes: Vec::new(),
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| HistoryError::UnknownEntry(id.to_owned()))?;
         validate_entry_identity(&entry, id)?;
-        self.snapshot_metadata(&entry.revision)?;
         Ok(entry)
+    }
+
+    /// Drafts a Git commit message from the local publication log.
+    pub fn commit_message(&self) -> Result<Option<String>, HistoryError> {
+        let head = git_head(&self.root);
+        let baseline: Option<i64> = self.db.query_row(
+            "SELECT COALESCE(
+                (SELECT MAX(id) FROM entries WHERE git_head = ?
+                   AND id < (SELECT MAX(id) FROM entries)),
+                (SELECT MAX(id) FROM entries WHERE git_head <> ?))",
+            params![head, head],
+            |row| row.get(0),
+        )?;
+        let mut query = self
+            .db
+            .prepare("SELECT id FROM entries WHERE id > ? ORDER BY id DESC LIMIT ?")?;
+        let limit = if baseline.is_some() { i64::MAX } else { 20 };
+        let mut entries = query
+            .query_map(params![baseline.unwrap_or(0), limit], |row| {
+                let id: i64 = row.get(0)?;
+                Ok(format!("{id:012}"))
+            })?
+            .map(|id| self.entry_metadata(&id?))
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.reverse();
+        let Some(first) = entries.first() else {
+            return Ok(None);
+        };
+        let summary = first
+            .summary
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let suffix = if entries.len() > 1 {
+            format!(" (+{} more)", entries.len() - 1)
+        } else {
+            String::new()
+        };
+        let mut message: String = summary.chars().take(72 - suffix.len()).collect();
+        message.push_str(&suffix);
+        message.push('\n');
+        for entry in entries {
+            let summary = entry
+                .summary
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let bullet = match entry.origin.kind {
+                OriginKind::Agent => {
+                    let explanation = entry.explanation.lines().collect::<Vec<_>>().join("\n  ");
+                    format!("- (agent {}) {summary}: {explanation}", entry.origin.name)
+                }
+                OriginKind::Human => format!("- (you) {summary}"),
+                OriginKind::System => format!("- (system) {summary}"),
+            };
+            message.push('\n');
+            message.push_str(&bullet);
+        }
+        Ok(Some(message))
     }
 
     /// Produces an exact unified source diff against an entry's parent.
     pub fn diff(&self, id: &str) -> Result<String, HistoryError> {
         let entry = self.entry_metadata(id)?;
-        let after = self.snapshot_metadata(&entry.revision)?;
+        let after = self.snapshot_sources(&entry.revision)?;
         let before = match &entry.parent {
             Some(parent) => {
                 let parent = self.entry_metadata(parent)?;
-                Some(self.snapshot_metadata(&parent.revision)?)
+                Some(self.snapshot_sources(&parent.revision)?)
             }
             None => None,
         };
@@ -399,7 +770,7 @@ impl HistoryStore {
     /// The exact Project an entry published, rebuilt from its snapshot.
     pub fn bundle_at(&self, id: &str) -> Result<ProjectBundle, HistoryError> {
         let entry = self.entry_metadata(id)?;
-        let snapshot = self.snapshot_metadata(&entry.revision)?;
+        let snapshot = self.snapshot_sources(&entry.revision)?;
         let asset_bytes = self.snapshot_asset_bytes(&snapshot)?;
         Ok(load_project_sources_with_assets(
             self.root.clone(),
@@ -412,7 +783,7 @@ impl HistoryStore {
     /// show every value it held, far cheaper than [`HistoryStore::bundle_at`].
     pub fn project_at(&self, id: &str) -> Result<Option<crate::model::Project>, HistoryError> {
         let entry = self.entry_metadata(id)?;
-        let snapshot = self.snapshot_metadata(&entry.revision)?;
+        let snapshot = self.snapshot_sources(&entry.revision)?;
         Ok(
             load_project_sources_with_assets(self.root.clone(), snapshot.sources, &BTreeMap::new())
                 .project,
@@ -423,8 +794,8 @@ impl HistoryStore {
     pub fn diff_between(&self, from_id: &str, to_id: &str) -> Result<String, HistoryError> {
         let from = self.entry_metadata(from_id)?;
         let to = self.entry_metadata(to_id)?;
-        let before = self.snapshot_metadata(&from.revision)?;
-        let after = self.snapshot_metadata(&to.revision)?;
+        let before = self.snapshot_sources(&from.revision)?;
+        let after = self.snapshot_sources(&to.revision)?;
         Ok(diff_snapshots(Some(&before), &after))
     }
 
@@ -436,7 +807,7 @@ impl HistoryStore {
         explanation: impl Into<String>,
     ) -> Result<HistoryEntry, HistoryError> {
         let target = self.entry_metadata(target_id)?;
-        let snapshot = self.snapshot_metadata(&target.revision)?;
+        let snapshot = self.snapshot_sources(&target.revision)?;
         let asset_bytes = self.snapshot_asset_bytes(&snapshot)?;
         let previous = load_project(&self.root).map_err(HistoryError::Project)?;
         let target_bundle = load_project_sources_with_assets(
@@ -465,6 +836,7 @@ impl HistoryStore {
                 reconcile_source_set(transaction.root, &snapshot.sources, &previous.sources)?;
                 reconcile_asset_set(
                     transaction.root,
+                    &self.metadata,
                     &snapshot.assets,
                     transaction.before_asset_files,
                     false,
@@ -484,33 +856,22 @@ impl HistoryStore {
             Some(state) => Some(self.snapshot(&state.active_revision)?),
             None => None,
         };
-        let snapshot = SourceSnapshot {
-            schema_version: HISTORY_SCHEMA,
-            revision: bundle.revision.clone(),
-            sources: bundle.sources.clone(),
-            assets: snapshot_assets(&bundle.assets),
-        };
-        let snapshot_path = self.snapshot_path(&bundle.revision);
-        if snapshot_path.exists() {
-            let existing = self.snapshot(&bundle.revision)?;
-            if existing.sources != snapshot.sources || existing.assets != snapshot.assets {
-                return Err(HistoryError::Corrupt(format!(
-                    "snapshot {} does not match its content-addressed Project state",
-                    bundle.revision
-                )));
-            }
-        } else {
-            write_json_atomic(&snapshot_path, &snapshot)?;
-        }
+        let snapshot = snapshot_from_bundle(bundle);
+        validate_snapshot_integrity(&snapshot)?;
+        let manifest = self.persist_snapshot(&snapshot)?;
         let sequence = self.next_sequence()?;
         let id = format!("{sequence:012}");
         let created_at = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .map_err(|error| HistoryError::Clock(error.to_string()))?;
+        let git_head = git_head(&self.root);
+        let git_branch = git_head
+            .as_ref()
+            .and_then(|_| git(&self.root, &["symbolic-ref", "--short", "-q", "HEAD"]));
         let entry = HistoryEntry {
             schema_version: HISTORY_SCHEMA,
             id: id.clone(),
-            sequence,
+            sequence: sequence as u64,
             revision: bundle.revision.clone(),
             created_at,
             origin: publication.origin,
@@ -520,16 +881,80 @@ impl HistoryStore {
                 .as_ref()
                 .map(|state| state.active_entry.clone()),
             restored_from: publication.restored_from,
+            git_head,
+            git_branch,
+            git_transition: None,
             changes: summarize_changes(previous_snapshot.as_ref(), &snapshot),
         };
-        write_json_atomic(&self.entry_path(&id), &entry)?;
-        let state = ActiveState {
-            schema_version: HISTORY_SCHEMA,
-            active_entry: id.clone(),
-            active_revision: bundle.revision.clone(),
+        validate_entry_identity(&entry, &id)?;
+        let transaction = self.db.unchecked_transaction()?;
+        let existing = self.tree_id(&entry.revision)?;
+        let tree = if let Some(tree) = existing {
+            let stored = self.tree_manifest(&entry.revision, tree)?;
+            if stored.sources != manifest.sources || stored.assets != manifest.assets {
+                return Err(HistoryError::Corrupt(format!(
+                    "tree {} differs from publication",
+                    entry.revision
+                )));
+            }
+            tree
+        } else {
+            transaction.execute(
+                "INSERT INTO trees(revision) VALUES (?)",
+                [&entry.revision.0],
+            )?;
+            let tree = transaction.last_insert_rowid();
+            let mut insert = transaction.prepare(
+                "INSERT INTO tree_files(tree_id, path, kind, sha256, byte_len) VALUES (?, ?, ?, ?, ?)"
+            )?;
+            for (kind, files) in [("source", &manifest.sources), ("media", &manifest.assets)] {
+                for (path, object) in files {
+                    insert.execute(params![
+                        tree,
+                        path.as_os_str().as_bytes(),
+                        kind,
+                        object.sha256,
+                        object.byte_len as i64
+                    ])?;
+                }
+            }
+            tree
         };
-        write_json_atomic(&self.metadata.join(STATE_FILE), &state)?;
-        write_atomic(&self.commit_path(&id), b"committed\n")?;
+        let origin = match entry.origin.kind {
+            OriginKind::Human => "human",
+            OriginKind::Agent => "agent",
+            OriginKind::System => "system",
+        };
+        transaction.execute(
+            "INSERT INTO entries(id, tree_id, parent, restored_from, origin_kind, origin_name,
+                                 summary, explanation, created_at, git_head, git_branch)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                sequence,
+                tree,
+                entry
+                    .parent
+                    .as_deref()
+                    .map(|id| id.parse::<i64>().expect("canonical parent id")),
+                entry
+                    .restored_from
+                    .as_deref()
+                    .map(|id| id.parse::<i64>().expect("canonical restore id")),
+                origin,
+                entry.origin.name,
+                entry.summary,
+                entry.explanation,
+                entry.created_at,
+                entry.git_head,
+                entry.git_branch
+            ],
+        )?;
+        transaction.execute(
+            "INSERT INTO active(singleton, entry_id) VALUES (1, ?)
+             ON CONFLICT(singleton) DO UPDATE SET entry_id = excluded.entry_id",
+            [sequence],
+        )?;
+        transaction.commit()?;
         Ok(entry)
     }
 
@@ -567,54 +992,100 @@ impl HistoryStore {
         Ok(())
     }
 
-    fn next_sequence(&self) -> Result<u64, HistoryError> {
-        let directory = self.metadata.join("history/entries");
-        let mut maximum = 0;
-        for item in fs::read_dir(&directory).map_err(|source| HistoryError::Io {
-            path: directory.clone(),
-            source,
-        })? {
-            let item = item.map_err(|source| HistoryError::Io {
-                path: directory.clone(),
-                source,
-            })?;
-            if let Some(sequence) = item
-                .path()
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .and_then(|stem| stem.parse::<u64>().ok())
-            {
-                maximum = maximum.max(sequence);
-            }
+    fn next_sequence(&self) -> Result<i64, HistoryError> {
+        let sequence =
+            self.db
+                .query_row("SELECT coalesce(max(id), 0) + 1 FROM entries", [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+        if sequence > 999_999_999_999 {
+            return Err(HistoryError::Corrupt("history sequence overflow".into()));
         }
-        maximum
-            .checked_add(1)
-            .ok_or_else(|| HistoryError::Corrupt("history sequence overflow".to_owned()))
+        Ok(sequence)
     }
 
     fn snapshot(&self, revision: &RevisionId) -> Result<SourceSnapshot, HistoryError> {
-        let snapshot = self.snapshot_metadata(revision)?;
+        let snapshot = self.snapshot_sources(revision)?;
         self.snapshot_asset_bytes(&snapshot)?;
         Ok(snapshot)
     }
 
-    fn snapshot_metadata(&self, revision: &RevisionId) -> Result<SourceSnapshot, HistoryError> {
+    fn snapshot_sources(&self, revision: &RevisionId) -> Result<SourceSnapshot, HistoryError> {
         validate_revision_id(revision)?;
-        let snapshot: SourceSnapshot = read_json(&self.snapshot_path(revision))?;
-        if snapshot.revision != *revision {
-            return Err(HistoryError::Corrupt(format!(
-                "snapshot {revision} has invalid identity"
-            )));
+        let tree = self
+            .tree_id(revision)?
+            .ok_or_else(|| HistoryError::Corrupt(format!("missing tree {revision}")))?;
+        self.tree_manifest(revision, tree)?.load(&self.metadata)
+    }
+
+    fn tree_id(&self, revision: &RevisionId) -> Result<Option<i64>, HistoryError> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id FROM trees WHERE revision = ?",
+                [&revision.0],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    fn tree_manifest(
+        &self,
+        revision: &RevisionId,
+        tree: i64,
+    ) -> Result<SnapshotManifest, HistoryError> {
+        let mut statement = self
+            .db
+            .prepare("SELECT path, kind, sha256, byte_len FROM tree_files WHERE tree_id = ?")?;
+        let mut rows = statement.query([tree])?;
+        let mut manifest = SnapshotManifest {
+            revision: revision.clone(),
+            sources: BTreeMap::new(),
+            assets: BTreeMap::new(),
+        };
+        while let Some(row) = rows.next()? {
+            let path = PathBuf::from(std::ffi::OsString::from_vec(row.get(0)?));
+            let files = match row
+                .get_ref(1)?
+                .as_str()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?
+            {
+                "source" => &mut manifest.sources,
+                "media" => &mut manifest.assets,
+                _ => return Err(HistoryError::Corrupt("invalid tree file kind".into())),
+            };
+            files.insert(
+                path,
+                SnapshotAsset {
+                    sha256: row.get(2)?,
+                    byte_len: row.get::<_, i64>(3)? as u64,
+                },
+            );
         }
-        validate_snapshot_integrity(&snapshot)?;
-        Ok(snapshot)
+        Ok(manifest)
     }
 
-    fn asset_blob_path(&self, sha256: &str) -> PathBuf {
-        self.metadata.join("history/assets").join(sha256)
+    fn persist_snapshot(
+        &self,
+        snapshot: &SourceSnapshot,
+    ) -> Result<SnapshotManifest, HistoryError> {
+        let mut sources = BTreeMap::new();
+        for (path, text) in &snapshot.sources {
+            let object = SnapshotAsset {
+                sha256: hash_bytes(text.as_bytes()),
+                byte_len: text.len() as u64,
+            };
+            self.persist_object(&object.sha256, object.byte_len, text.as_bytes())?;
+            sources.insert(path.clone(), object);
+        }
+        Ok(SnapshotManifest {
+            revision: snapshot.revision.clone(),
+            sources,
+            assets: snapshot.assets.clone(),
+        })
     }
 
-    fn persist_asset_blob(
+    fn persist_object(
         &self,
         sha256: &str,
         byte_len: u64,
@@ -622,22 +1093,25 @@ impl HistoryStore {
     ) -> Result<(), HistoryError> {
         if bytes.len() as u64 != byte_len || hash_bytes(bytes) != sha256 {
             return Err(HistoryError::Corrupt(format!(
-                "asset blob {sha256} does not match its exact-byte identity"
+                "object {sha256} does not match its exact-byte identity"
             )));
         }
-        let path = self.asset_blob_path(sha256);
+        let path = object_path(&self.metadata, sha256)?;
+        let parent = path.parent().expect("object fan-out directory");
+        create_owned_directory(parent)?;
+        sync_directory(&self.metadata.join("objects"))?;
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_file() => {
                 let existing = read_regular_file(&path)?;
                 if existing.len() as u64 != byte_len || hash_bytes(&existing) != sha256 {
                     return Err(HistoryError::Corrupt(format!(
-                        "history asset blob {sha256} is corrupt"
+                        "history object {sha256} is corrupt"
                     )));
                 }
             }
             Ok(_) => {
                 return Err(HistoryError::Corrupt(format!(
-                    "history asset blob {sha256} is not a regular file"
+                    "history object {sha256} is not a regular file"
                 )));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -650,7 +1124,7 @@ impl HistoryStore {
 
     fn persist_asset_blobs(&self, inventory: &AssetInventory) -> Result<(), HistoryError> {
         for asset in inventory.iter() {
-            self.persist_asset_blob(asset.sha256(), asset.byte_len(), asset.bytes())?;
+            self.persist_object(asset.sha256(), asset.byte_len(), asset.bytes())?;
         }
         Ok(())
     }
@@ -720,7 +1194,7 @@ impl HistoryStore {
                 sha256: hash_bytes(&bytes),
                 byte_len,
             };
-            self.persist_asset_blob(&identity.sha256, identity.byte_len, &bytes)?;
+            self.persist_object(&identity.sha256, identity.byte_len, &bytes)?;
             captured.insert(relative, identity);
         }
         Ok(captured)
@@ -820,39 +1294,28 @@ impl HistoryStore {
         before: &ProjectBundle,
         after: &ProjectBundle,
     ) -> Result<BTreeMap<PathBuf, SnapshotAsset>, HistoryError> {
-        let path = self.metadata.join(SOURCE_TRANSACTION_FILE);
-        if path.exists() {
+        if self.pending_source_transaction()?.is_some() {
             return Err(HistoryError::Corrupt(
-                "a prior source transaction was not recovered".to_owned(),
+                "a prior source transaction was not recovered".into(),
             ));
         }
         self.persist_asset_blobs(&before.assets)?;
         self.persist_asset_blobs(&after.assets)?;
         let before_asset_files = self.capture_before_asset_files(before, after)?;
+        let before = snapshot_from_bundle(before);
+        let after = snapshot_from_bundle(after);
+        validate_transaction_snapshot(&self.metadata, &before, &before_asset_files)?;
+        validate_transaction_snapshot(&self.metadata, &after, &after.assets)?;
         let transaction = SourceTransaction {
-            schema_version: HISTORY_SCHEMA,
             previous_active_entry: self.active_state()?.map(|state| state.active_entry),
-            before: SourceSnapshot {
-                schema_version: HISTORY_SCHEMA,
-                revision: before.revision.clone(),
-                sources: before.sources.clone(),
-                assets: snapshot_assets(&before.assets),
-            },
-            after: SourceSnapshot {
-                schema_version: HISTORY_SCHEMA,
-                revision: after.revision.clone(),
-                sources: after.sources.clone(),
-                assets: snapshot_assets(&after.assets),
-            },
-            before_asset_files: Some(before_asset_files.clone()),
+            before: self.persist_snapshot(&before)?,
+            after: self.persist_snapshot(&after)?,
+            before_asset_files: before_asset_files.clone(),
         };
-        validate_transaction_snapshot(&self.metadata, &transaction.before, &before_asset_files)?;
-        validate_transaction_snapshot(
-            &self.metadata,
-            &transaction.after,
-            &transaction.after.assets,
+        self.db.execute(
+            "INSERT INTO source_transaction(singleton, journal) VALUES (1, ?)",
+            [serde_json::to_vec(&transaction).map_err(HistoryError::Json)?],
         )?;
-        write_json_atomic(&path, &transaction)?;
         Ok(before_asset_files)
     }
 
@@ -860,211 +1323,231 @@ impl HistoryStore {
         self.clear_source_transaction()
     }
 
+    fn pending_source_transaction(&self) -> Result<Option<SourceTransaction>, HistoryError> {
+        let journal: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT journal FROM source_transaction WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        journal
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(HistoryError::Json))
+            .transpose()
+    }
+
     fn abort_source_transaction(&self) -> Result<(), HistoryError> {
-        let path = self.metadata.join(SOURCE_TRANSACTION_FILE);
-        let transaction: SourceTransaction = read_json(&path)?;
-        let before_assets = transaction
-            .before_asset_files
-            .as_ref()
-            .unwrap_or(&transaction.before.assets);
-        validate_transaction_snapshot(&self.metadata, &transaction.before, before_assets)?;
-        reconcile_interrupted_source_set(
-            &self.root,
-            &transaction.before.sources,
-            &transaction.after.sources,
-        )?;
-        reconcile_asset_set(&self.root, before_assets, &transaction.after.assets, true)?;
-        self.clear_source_transaction()
+        self.recover_source_transaction()
     }
 
     fn recover_source_transaction(&self) -> Result<(), HistoryError> {
-        let path = self.metadata.join(SOURCE_TRANSACTION_FILE);
-        let Some(transaction): Option<SourceTransaction> = read_json_optional(&path)? else {
+        let Some(transaction) = self.pending_source_transaction()? else {
             return Ok(());
         };
-        if transaction.schema_version != HISTORY_SCHEMA {
-            return Err(HistoryError::Corrupt(
-                "source transaction has an unsupported schema".to_owned(),
-            ));
-        }
         let active = self.active_state()?;
         let committed_after = active.as_ref().is_some_and(|state| {
             state.active_revision == transaction.after.revision
                 && Some(state.active_entry.as_str()) != transaction.previous_active_entry.as_deref()
-                && self.commit_path(&state.active_entry).exists()
         });
-        let before_assets = transaction
-            .before_asset_files
-            .as_ref()
-            .unwrap_or(&transaction.before.assets);
+        let before = transaction.before.load(&self.metadata)?;
+        let after = transaction.after.load(&self.metadata)?;
         let (target, other, target_assets, other_assets) = if committed_after {
             (
-                &transaction.after,
-                &transaction.before,
-                &transaction.after.assets,
-                before_assets,
+                &after,
+                &before,
+                &after.assets,
+                &transaction.before_asset_files,
             )
         } else {
             (
-                &transaction.before,
-                &transaction.after,
-                before_assets,
-                &transaction.after.assets,
+                &before,
+                &after,
+                &transaction.before_asset_files,
+                &after.assets,
             )
         };
         validate_transaction_snapshot(&self.metadata, target, target_assets)?;
         reconcile_interrupted_source_set(&self.root, &target.sources, &other.sources)?;
-        reconcile_asset_set(&self.root, target_assets, other_assets, true)?;
+        reconcile_asset_set(
+            &self.root,
+            &self.metadata,
+            target_assets,
+            other_assets,
+            true,
+        )?;
         self.clear_source_transaction()
     }
 
     fn clear_source_transaction(&self) -> Result<(), HistoryError> {
-        let path = self.metadata.join(SOURCE_TRANSACTION_FILE);
-        fs::remove_file(&path).map_err(|source| HistoryError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        sync_directory(&self.metadata)
+        self.db
+            .execute("DELETE FROM source_transaction WHERE singleton = 1", [])?;
+        Ok(())
     }
 
-    fn recover_uncommitted_state(&self) -> Result<(), HistoryError> {
-        let state: Option<ActiveState> = read_json_optional(&self.metadata.join(STATE_FILE))?;
-        if let Some(state) = state {
-            validate_state_identity(&state)?;
-            if self.commit_path(&state.active_entry).exists() {
-                let entry = self.entry(&state.active_entry)?;
-                if entry.revision != state.active_revision {
-                    return Err(HistoryError::Corrupt(format!(
-                        "Active state does not match committed entry {}",
-                        state.active_entry
-                    )));
-                }
-            } else {
-                let interrupted: HistoryEntry = read_json(&self.entry_path(&state.active_entry))?;
-                validate_entry_identity(&interrupted, &state.active_entry)?;
-                if interrupted.revision != state.active_revision {
-                    return Err(HistoryError::Corrupt(format!(
-                        "interrupted entry {} does not match Active state",
-                        state.active_entry
-                    )));
-                }
-                match interrupted.parent {
-                    Some(parent_id) => {
-                        let parent = self.entry(&parent_id)?;
-                        let recovered = ActiveState {
-                            schema_version: HISTORY_SCHEMA,
-                            active_entry: parent.id,
-                            active_revision: parent.revision,
-                        };
-                        write_json_atomic(&self.metadata.join(STATE_FILE), &recovered)?;
-                    }
-                    None => {
-                        fs::remove_file(self.metadata.join(STATE_FILE)).map_err(|source| {
-                            HistoryError::Io {
-                                path: self.metadata.join(STATE_FILE),
-                                source,
-                            }
-                        })?;
-                        sync_directory(&self.metadata)?;
-                    }
-                }
-            }
+    // Requires the store's exclusive lock. Recovery runs before open returns.
+    #[allow(dead_code)]
+    fn gc(&self) -> Result<usize, HistoryError> {
+        if self.pending_source_transaction()?.is_some() {
+            return Err(HistoryError::Corrupt(
+                "cannot collect during a source transaction".into(),
+            ));
         }
-        self.remove_uncommitted_entries()
-    }
-
-    fn remove_metadata_temporary_files(&self) -> Result<(), HistoryError> {
-        for directory in [
-            self.metadata.clone(),
-            self.metadata.join("history/entries"),
-            self.metadata.join("history/snapshots"),
-            self.metadata.join("history/committed"),
-            self.metadata.join("history/assets"),
-        ] {
-            for item in fs::read_dir(&directory).map_err(|source| HistoryError::Io {
-                path: directory.clone(),
-                source,
-            })? {
-                let item = item.map_err(|source| HistoryError::Io {
-                    path: directory.clone(),
-                    source,
-                })?;
-                let name = item.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with('.') && name.contains(".tmp-") {
-                    let path = item.path();
-                    if item
-                        .file_type()
-                        .map_err(|source| HistoryError::Io {
-                            path: path.clone(),
-                            source,
-                        })?
-                        .is_dir()
-                    {
-                        return Err(HistoryError::Corrupt(format!(
-                            "temporary metadata path `{}` is unexpectedly a directory",
-                            path.display()
-                        )));
-                    }
-                    fs::remove_file(&path).map_err(|source| HistoryError::Io {
-                        path: path.clone(),
-                        source,
-                    })?;
+        let mut statement = self.db.prepare("SELECT DISTINCT sha256 FROM tree_files")?;
+        let referenced = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let objects = self.metadata.join("objects");
+        let mut removed = 0;
+        for fanout in storage_io(&objects, fs::read_dir(&objects))? {
+            let fanout = storage_io(&objects, fanout)?;
+            let directory = fanout.path();
+            if !storage_io(&directory, fanout.file_type())?.is_dir() {
+                continue;
+            }
+            for file in storage_io(&directory, fs::read_dir(&directory))? {
+                let file = storage_io(&directory, file)?;
+                let digest = format!(
+                    "{}{}",
+                    fanout.file_name().to_string_lossy(),
+                    file.file_name().to_string_lossy()
+                );
+                if fanout.file_name().len() == 2
+                    && valid_sha256(&digest)
+                    && !referenced.contains(&digest)
+                    && storage_io(&file.path(), file.file_type())?.is_file()
+                {
+                    storage_io(&file.path(), fs::remove_file(file.path()))?;
+                    removed += 1;
                 }
             }
             sync_directory(&directory)?;
         }
-        Ok(())
+        Ok(removed)
     }
+}
 
-    fn remove_uncommitted_entries(&self) -> Result<(), HistoryError> {
-        let directory = self.metadata.join("history/entries");
-        for item in fs::read_dir(&directory).map_err(|source| HistoryError::Io {
-            path: directory.clone(),
-            source,
-        })? {
-            let item = item.map_err(|source| HistoryError::Io {
-                path: directory.clone(),
-                source,
+impl SnapshotManifest {
+    fn load(self, metadata: &Path) -> Result<SourceSnapshot, HistoryError> {
+        validate_asset_manifest(&self.assets)?;
+        let mut sources = BTreeMap::new();
+        let mut total = 0u64;
+        for (path, object) in self.sources {
+            if !safe_source_path(&path)
+                || object.byte_len > MAX_SOURCE_BYTES
+                || object.byte_len > MAX_PROJECT_SOURCE_BYTES as u64 - total
+            {
+                return Err(HistoryError::Corrupt(format!(
+                    "invalid source object for {}",
+                    path.display()
+                )));
+            }
+            total += object.byte_len;
+            let bytes = read_object(metadata, &object)?;
+            let text = String::from_utf8(bytes).map_err(|_| {
+                HistoryError::Corrupt(format!("source {} is not UTF-8", path.display()))
             })?;
-            let path = item.path();
-            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                return Err(HistoryError::Corrupt(format!(
-                    "history entry path `{}` is not UTF-8",
-                    path.display()
-                )));
-            };
-            if !valid_entry_id(id) {
-                return Err(HistoryError::Corrupt(format!(
-                    "history entry path `{}` has an invalid identity",
-                    path.display()
-                )));
-            }
-            if !self.commit_path(id).exists() {
-                fs::remove_file(&path).map_err(|source| HistoryError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-            }
+            sources.insert(path, text);
         }
-        sync_directory(&directory)
+        let snapshot = SourceSnapshot {
+            schema_version: HISTORY_SCHEMA,
+            revision: self.revision,
+            sources,
+            assets: self.assets,
+        };
+        validate_snapshot_integrity(&snapshot)?;
+        Ok(snapshot)
     }
+}
 
-    fn entry_path(&self, id: &str) -> PathBuf {
-        self.metadata
-            .join("history/entries")
-            .join(format!("{id}.json"))
+fn snapshot_from_bundle(bundle: &ProjectBundle) -> SourceSnapshot {
+    SourceSnapshot {
+        schema_version: HISTORY_SCHEMA,
+        revision: bundle.revision.clone(),
+        sources: bundle.sources.clone(),
+        assets: snapshot_assets(&bundle.assets),
     }
+}
 
-    fn commit_path(&self, id: &str) -> PathBuf {
-        self.metadata.join("history/committed").join(id)
+/// Binds an overridden store to one Project so a globally exported
+/// `CRUMP_HISTORY_DIR` can never mix two Projects' histories.
+fn bind_override_store(db: &Connection, root: &Path, metadata: &Path) -> Result<(), HistoryError> {
+    let root_bytes = root.as_os_str().as_bytes();
+    let bound: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT project_root FROM store_binding WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match bound {
+        Some(bound) if bound == root_bytes => Ok(()),
+        Some(bound) => Err(HistoryError::Corrupt(format!(
+            "history store {} belongs to Project {}; point CRUMP_HISTORY_DIR at a separate directory for {}",
+            metadata.display(),
+            Path::new(std::ffi::OsStr::from_bytes(&bound)).display(),
+            root.display()
+        ))),
+        None => {
+            db.execute(
+                "INSERT INTO store_binding(singleton, project_root) VALUES (1, ?)",
+                [root_bytes],
+            )?;
+            Ok(())
+        }
     }
+}
 
-    fn snapshot_path(&self, revision: &RevisionId) -> PathBuf {
-        self.metadata
-            .join("history/snapshots")
-            .join(format!("{}.json", revision.0))
+pub(crate) fn history_directory(root: &Path) -> PathBuf {
+    std::env::var_os("CRUMP_HISTORY_DIR").map_or_else(|| root.join(METADATA_DIR), PathBuf::from)
+}
+
+fn storage_io<T>(path: &Path, result: std::io::Result<T>) -> Result<T, HistoryError> {
+    result.map_err(|source| HistoryError::Io {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+fn create_directory(path: &Path) -> Result<(), HistoryError> {
+    storage_io(path, fs::create_dir_all(path))
+}
+
+fn ensure_storage_type(
+    path: &Path,
+    allowed: impl FnOnce(fs::FileType) -> bool,
+) -> Result<(), HistoryError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if allowed(metadata.file_type()) => Ok(()),
+        Ok(_) => Err(HistoryError::Corrupt(format!(
+            "unsafe history storage path {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(HistoryError::Io {
+            path: path.to_owned(),
+            source,
+        }),
     }
+}
+
+fn create_owned_directory(path: &Path) -> Result<(), HistoryError> {
+    ensure_storage_type(path, |kind| kind.is_dir())?;
+    create_directory(path)
+}
+
+fn object_path(metadata: &Path, digest: &str) -> Result<PathBuf, HistoryError> {
+    if !valid_sha256(digest) {
+        return Err(HistoryError::Corrupt(format!(
+            "invalid object digest {digest}"
+        )));
+    }
+    let objects = metadata.join("objects");
+    ensure_storage_type(&objects, |kind| kind.is_dir())?;
+    let (fanout, filename) = digest.split_at(2);
+    let directory = objects.join(fanout);
+    ensure_storage_type(&directory, |kind| kind.is_dir())?;
+    Ok(directory.join(filename))
 }
 
 fn valid_entry_id(id: &str) -> bool {
@@ -1084,21 +1567,6 @@ fn validate_revision_id(revision: &RevisionId) -> Result<(), HistoryError> {
             "invalid Revision ID `{revision}`"
         )))
     }
-}
-
-fn validate_state_identity(state: &ActiveState) -> Result<(), HistoryError> {
-    if state.schema_version != HISTORY_SCHEMA {
-        return Err(HistoryError::Corrupt(
-            "Active Revision state has an unsupported schema".to_owned(),
-        ));
-    }
-    if !valid_entry_id(&state.active_entry) {
-        return Err(HistoryError::Corrupt(format!(
-            "Active state has invalid entry identity `{}`",
-            state.active_entry
-        )));
-    }
-    validate_revision_id(&state.active_revision)
 }
 
 fn validate_entry_identity(entry: &HistoryEntry, expected_id: &str) -> Result<(), HistoryError> {
@@ -1134,11 +1602,11 @@ fn read_regular_file(path: &Path) -> Result<Vec<u8>, HistoryError> {
     match read_regular_asset_bytes(path) {
         Ok(bytes) => Ok(bytes),
         Err(AssetReadError::Unsafe(message)) => Err(HistoryError::Corrupt(format!(
-            "history asset blob `{}` is unsafe: {message}",
+            "history object `{}` is unsafe: {message}",
             path.display()
         ))),
         Err(AssetReadError::TooLarge) => Err(HistoryError::Corrupt(format!(
-            "history asset blob `{}` exceeds the {MAX_MEDIA_ASSET_BYTES}-byte maximum",
+            "history object `{}` exceeds the {MAX_MEDIA_ASSET_BYTES}-byte maximum",
             path.display()
         ))),
         Err(AssetReadError::Unreadable(source)) => Err(HistoryError::Io {
@@ -1188,15 +1656,7 @@ fn read_asset_manifest_bytes(
     validate_asset_manifest(assets)?;
     let mut bytes = BTreeMap::new();
     for (relative, asset) in assets {
-        let path = metadata.join("history/assets").join(&asset.sha256);
-        let content = read_regular_file(&path)?;
-        if content.len() as u64 != asset.byte_len || hash_bytes(&content) != asset.sha256 {
-            return Err(HistoryError::Corrupt(format!(
-                "history asset blob {} does not match `{}`",
-                asset.sha256,
-                relative.display()
-            )));
-        }
+        let content = read_object(metadata, asset)?;
         bytes.insert(relative.clone(), content);
     }
     Ok(bytes)
@@ -1319,25 +1779,6 @@ fn validate_snapshot_integrity(snapshot: &SourceSnapshot) -> Result<(), HistoryE
         )));
     }
     Ok(())
-}
-
-fn committed_ids(metadata: &Path) -> Result<Vec<String>, HistoryError> {
-    let directory = metadata.join("history/committed");
-    fs::read_dir(&directory)
-        .map_err(|source| HistoryError::Io {
-            path: directory.clone(),
-            source,
-        })?
-        .map(|item| {
-            let item = item.map_err(|source| HistoryError::Io {
-                path: directory.clone(),
-                source,
-            })?;
-            item.file_name()
-                .into_string()
-                .map_err(|_| HistoryError::Corrupt("history marker is not UTF-8".to_owned()))
-        })
-        .collect()
 }
 
 fn summarize_changes(before: Option<&SourceSnapshot>, after: &SourceSnapshot) -> Vec<SourceChange> {
@@ -1525,6 +1966,7 @@ fn reconcile_interrupted_source_set(
 
 fn reconcile_asset_set(
     root: &Path,
+    metadata: &Path,
     target: &BTreeMap<PathBuf, SnapshotAsset>,
     other: &BTreeMap<PathBuf, SnapshotAsset>,
     interrupted: bool,
@@ -1538,7 +1980,6 @@ fn reconcile_asset_set(
             )));
         }
     }
-    let metadata = root.join(METADATA_DIR);
     for relative in paths {
         let path = root.join(&relative);
         ensure_transaction_parent(root, &path)?;
@@ -1572,11 +2013,11 @@ fn reconcile_asset_set(
         };
         let target_bytes = target
             .get(&relative)
-            .map(|asset| read_asset_blob(&metadata, asset))
+            .map(|asset| read_object(metadata, asset))
             .transpose()?;
         let other_bytes = other
             .get(&relative)
-            .map(|asset| read_asset_blob(&metadata, asset))
+            .map(|asset| read_object(metadata, asset))
             .transpose()?;
         if interrupted
             && (current.as_deref() == target_bytes.as_deref()
@@ -1601,12 +2042,12 @@ fn reconcile_asset_set(
     Ok(())
 }
 
-fn read_asset_blob(metadata: &Path, asset: &SnapshotAsset) -> Result<Vec<u8>, HistoryError> {
-    let path = metadata.join("history/assets").join(&asset.sha256);
+fn read_object(metadata: &Path, asset: &SnapshotAsset) -> Result<Vec<u8>, HistoryError> {
+    let path = object_path(metadata, &asset.sha256)?;
     let bytes = read_regular_file(&path)?;
     if bytes.len() as u64 != asset.byte_len || hash_bytes(&bytes) != asset.sha256 {
         return Err(HistoryError::Corrupt(format!(
-            "history asset blob {} is corrupt",
+            "history object {} is corrupt",
             asset.sha256
         )));
     }
@@ -1865,36 +2306,6 @@ fn sync_directory(path: &Path) -> Result<(), HistoryError> {
         })
 }
 
-fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), HistoryError> {
-    let mut bytes = serde_json::to_vec_pretty(value).map_err(HistoryError::Json)?;
-    bytes.push(b'\n');
-    write_atomic(path, &bytes)
-}
-
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, HistoryError> {
-    let mut file = File::open(path).map_err(|source| HistoryError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|source| HistoryError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    serde_json::from_slice(&bytes).map_err(HistoryError::Json)
-}
-
-fn read_json_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, HistoryError> {
-    match read_json(path) {
-        Ok(value) => Ok(Some(value)),
-        Err(HistoryError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 fn hash_bytes(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -1911,7 +2322,10 @@ pub enum HistoryError {
         /// Operating-system error.
         source: std::io::Error,
     },
-    /// JSON metadata was malformed.
+    /// SQLite storage operation failed.
+    #[error("history database: {0}")]
+    Database(#[from] rusqlite::Error),
+    /// Source recovery journal was malformed.
     #[error("history metadata is invalid: {0}")]
     Json(serde_json::Error),
     /// Current Candidate cannot publish.
@@ -2141,11 +2555,8 @@ project "History" {
                 Publication::new(ChangeOrigin::system("test"), "Media", "bootstrap"),
             )
             .expect("publish");
-        fs::write(
-            directory.path().join(".crump/history/assets").join(digest),
-            b"tampered",
-        )
-        .expect("tamper blob");
+        fs::write(object_path(&store.metadata, &digest).unwrap(), b"tampered")
+            .expect("tamper blob");
         assert!(store.active_state().expect("metadata state").is_some());
         assert_eq!(store.list().expect("metadata list").len(), 1);
         assert!(matches!(
@@ -2180,7 +2591,7 @@ project "History" {
                 Publication::new(ChangeOrigin::system("test"), "Media", "bootstrap"),
             )
             .expect("publish");
-        let blob = directory.path().join(".crump/history/assets").join(digest);
+        let blob = object_path(&store.metadata, &digest).unwrap();
         fs::remove_file(&blob).expect("remove owned blob");
         let outside = tempdir().expect("outside history");
         let external_blob = outside.path().join("blob");
@@ -2191,6 +2602,71 @@ project "History" {
             store.active_bundle(),
             Err(HistoryError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn records_git_context_and_drafts_commit_messages() {
+        let directory = tempdir().unwrap();
+        let repo = directory.path();
+        if git(repo, &["--version"]).is_none() {
+            return;
+        }
+        let run = |args: &[&str]| git(repo, args).expect("temporary repository Git command");
+        run(&["init", "-b", "main"]);
+        run(&["config", "--local", "user.name", "Sam"]);
+        run(&["config", "--local", "user.email", "sam@example.invalid"]);
+        run(&["config", "--local", "commit.gpgsign", "false"]);
+        run(&["config", "--local", "core.hooksPath", "/dev/null"]);
+        let root = repo.join("song");
+        fs::create_dir(&root).unwrap();
+        let source = root.join(PROJECT_FILE);
+        fs::write(&source, SOURCE).unwrap();
+        run(&["add", "song"]);
+        run(&["commit", "-m", "Start song"]);
+        let head = run(&["rev-parse", "HEAD"]);
+        let store = HistoryStore::open(&root).unwrap();
+        let publish = |origin, summary, explanation| {
+            store
+                .publish(
+                    &load_project(&root).unwrap(),
+                    Publication::new(origin, summary, explanation),
+                )
+                .unwrap()
+        };
+        let first = publish(ChangeOrigin::human("tester"), "Initial state", "");
+        assert_eq!(first.git_head.as_deref(), Some(head.as_str()));
+        assert_eq!(first.git_branch.as_deref(), Some("main"));
+
+        fs::write(repo.join("README"), "Outside Project").unwrap();
+        run(&["add", "README"]);
+        run(&["commit", "-m", "Unrelated commit"]);
+        fs::write(&source, SOURCE.replace("-6db", "-3db")).unwrap();
+        run(&["add", "song"]);
+        run(&["commit", "-m", "Raise drums"]);
+        run(&["checkout", "--detach"]);
+        let incoming = publish(ChangeOrigin::human("tester"), "Incoming balance", "");
+        assert_eq!(incoming.git_branch, None);
+        for entry in [
+            store.entry(&incoming.id).unwrap(),
+            store.list().unwrap().pop().unwrap(),
+        ] {
+            let transition = entry.git_transition.unwrap();
+            assert_eq!(transition.from, head);
+            assert_eq!(Some(transition.to), incoming.git_head);
+            assert_eq!(transition.commits.len(), 1);
+            assert_eq!(transition.commits[0].author, "Sam");
+            assert_eq!(transition.commits[0].subject, "Raise drums");
+        }
+        fs::write(&source, SOURCE.replace("-6db", "-2db")).unwrap();
+        publish(
+            ChangeOrigin::agent("Mixer"),
+            "Lift drums",
+            "Bring the kick forward",
+        );
+        assert_eq!(
+            store.commit_message().unwrap().as_deref(),
+            Some("Lift drums\n\n- (agent Mixer) Lift drums: Bring the kick forward")
+        );
     }
 
     #[test]
@@ -2225,6 +2701,8 @@ project "History" {
                 ),
             )
             .unwrap();
+        assert_eq!(first_entry.git_head, None);
+        assert_eq!(first_entry.git_branch, None);
         assert!(store.diff(&second_entry.id).unwrap().contains("-3db"));
         let restored = store
             .restore(
@@ -2297,49 +2775,7 @@ project "History" {
             store.active_state().unwrap().unwrap().active_revision,
             before.revision
         );
-        assert!(!store.metadata.join(SOURCE_TRANSACTION_FILE).exists());
-    }
-
-    #[test]
-    fn legacy_sample_free_snapshots_without_an_asset_manifest_still_load() {
-        let directory = tempdir().expect("Project root");
-        fs::write(directory.path().join(PROJECT_FILE), SOURCE).expect("Project source");
-        let bundle = load_project(directory.path()).expect("Candidate");
-        let revision = bundle.revision.clone();
-        let store = HistoryStore::open(directory.path()).expect("History");
-        store
-            .publish(
-                &bundle,
-                Publication::new(ChangeOrigin::system("test"), "Initial", "legacy fixture"),
-            )
-            .expect("publish");
-        drop(store);
-
-        let snapshot_path = directory
-            .path()
-            .join(METADATA_DIR)
-            .join("history/snapshots")
-            .join(format!("{revision}.json"));
-        let mut snapshot: serde_json::Value =
-            serde_json::from_slice(&fs::read(&snapshot_path).expect("snapshot"))
-                .expect("snapshot JSON");
-        snapshot
-            .as_object_mut()
-            .expect("snapshot object")
-            .remove("assets");
-        fs::write(
-            &snapshot_path,
-            serde_json::to_vec_pretty(&snapshot).expect("snapshot JSON"),
-        )
-        .expect("legacy snapshot");
-
-        let store = HistoryStore::open(directory.path()).expect("legacy History");
-        let active = store
-            .active_bundle()
-            .expect("Active bundle")
-            .expect("Active state");
-        assert_eq!(active.revision, revision);
-        assert!(active.assets.is_empty());
+        assert!(store.pending_source_transaction().unwrap().is_none());
     }
 
     #[test]
@@ -2523,15 +2959,9 @@ project "History" {
         write_atomic(&path, changed.as_bytes()).unwrap();
         drop(store);
 
-        let _recovered = HistoryStore::open(directory.path()).unwrap();
+        let recovered = HistoryStore::open(directory.path()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), SOURCE);
-        assert!(
-            !directory
-                .path()
-                .join(METADATA_DIR)
-                .join(SOURCE_TRANSACTION_FILE)
-                .exists()
-        );
+        assert!(recovered.pending_source_transaction().unwrap().is_none());
     }
 
     #[test]
@@ -2549,7 +2979,7 @@ instrument shared "Shared" stock_drums {
         let root_source = SOURCE.replacen("crump 1\n", "crump 1\nimport \"library:shared\"\n", 1);
         let module_path = directory.path().join("library/shared.crump");
         fs::create_dir_all(module_path.parent().unwrap()).unwrap();
-        fs::write(directory.path().join(PROJECT_FILE), root_source).unwrap();
+        fs::write(directory.path().join(PROJECT_FILE), &root_source).unwrap();
         fs::write(&module_path, MODULE).unwrap();
 
         let first = load_project(directory.path()).unwrap();
@@ -2578,37 +3008,113 @@ instrument shared "Shared" stock_drums {
             )
             .unwrap();
         assert_eq!(fs::read_to_string(module_path).unwrap(), MODULE);
+        let mut paths = fs::read_dir(store.metadata.join("objects"))
+            .unwrap()
+            .flat_map(|directory| fs::read_dir(directory.unwrap().path()).unwrap())
+            .map(|file| file.unwrap().path())
+            .collect::<Vec<_>>();
+        paths.sort();
+        let mut expected = [
+            root_source,
+            MODULE.to_owned(),
+            MODULE.replace("0.4 0.4", "0.4 0.7"),
+        ]
+        .map(|text| object_path(&store.metadata, &hash_bytes(text.as_bytes())).unwrap());
+        expected.sort();
+        assert_eq!(paths, expected);
     }
 
     #[test]
-    fn rejects_tampered_content_addressed_snapshots() {
+    fn immutable_source_objects_and_rolled_back_publication() {
         let directory = tempdir().unwrap();
-        fs::write(directory.path().join(PROJECT_FILE), SOURCE).unwrap();
-        let bundle = load_project(directory.path()).unwrap();
-        let revision = bundle.revision.clone();
-        let store = HistoryStore::open(directory.path()).unwrap();
+        let root = directory.path();
+        let source = root.join(PROJECT_FILE);
+        fs::write(&source, SOURCE).unwrap();
+        let store = HistoryStore::open(root).unwrap();
+        let initial = load_project(root).unwrap();
+        let publish = |bundle: &ProjectBundle| {
+            store.publish(
+                bundle,
+                Publication::new(ChangeOrigin::system("test"), "publish", "test"),
+            )
+        };
+        let first = publish(&initial).unwrap();
+        let blob = object_path(&store.metadata, &hash_bytes(SOURCE.as_bytes())).unwrap();
+        assert_eq!(fs::read(&blob).unwrap(), SOURCE.as_bytes());
+        for _ in 0..3 {
+            store
+                .restore(&first.id, ChangeOrigin::human("test"), "repeat")
+                .unwrap();
+        }
+        let count: u32 = store
+            .db
+            .query_row("SELECT count(*) FROM tree_files", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let previous = store.active_state().unwrap().unwrap();
+        fs::write(&source, format!("{SOURCE}\n")).unwrap();
+        let candidate = load_project(root).unwrap();
         store
-            .publish(
-                &bundle,
-                Publication::new(ChangeOrigin::system("test"), "initial", "initial"),
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_publication BEFORE UPDATE ON active
+             BEGIN SELECT RAISE(ABORT, 'test interruption'); END;",
             )
             .unwrap();
+        assert!(publish(&candidate).is_err());
+        let orphan = object_path(
+            &store.metadata,
+            &hash_bytes(candidate.sources[Path::new(PROJECT_FILE)].as_bytes()),
+        )
+        .unwrap();
+        assert!(orphan.is_file());
         drop(store);
+        let store = HistoryStore::open(root).unwrap();
+        assert_eq!(
+            store.active_state().unwrap().unwrap().active_entry,
+            previous.active_entry
+        );
+        assert_eq!(store.list().unwrap().len(), 4);
+        assert_eq!(store.gc().unwrap(), 1);
+        assert!(!orphan.exists());
 
-        let snapshot = directory
-            .path()
-            .join(METADATA_DIR)
-            .join("history/snapshots")
-            .join(format!("{revision}.json"));
-        let tampered = fs::read_to_string(&snapshot)
+        fs::write(&blob, b"corrupt").unwrap();
+        assert!(store.active_bundle().is_err());
+        fs::remove_file(blob).unwrap();
+        assert!(store.active_bundle().is_err());
+    }
+
+    #[test]
+    fn metadata_override_and_legacy_rejection() {
+        let project = tempdir().unwrap();
+        let override_dir = tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let store = HistoryStore::open_at(root.clone(), override_dir.path().to_owned()).unwrap();
+        assert_eq!(
+            fs::read(override_dir.path().join(".gitignore")).unwrap(),
+            b"*\n"
+        );
+        assert!(override_dir.path().join("history.db").is_file());
+        assert!(!root.join(METADATA_DIR).exists());
+        drop(store);
+        HistoryStore::open_at(root.clone(), override_dir.path().to_owned()).unwrap();
+        let other = tempdir().unwrap();
+        let other_root = other.path().canonicalize().unwrap();
+        let error = HistoryStore::open_at(other_root, override_dir.path().to_owned())
+            .err()
             .unwrap()
-            .replace("-6db", "-5db");
-        fs::write(snapshot, tampered).unwrap();
-        let error = match HistoryStore::open(directory.path()) {
-            Ok(_) => panic!("tampered snapshot was accepted"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, HistoryError::Corrupt(_)));
+            .to_string();
+        assert!(error.contains("belongs to Project"), "{error}");
+        fs::create_dir_all(root.join(".crump/history/snapshots")).unwrap();
+        let error = HistoryStore::open_at(root.clone(), root.join(METADATA_DIR))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("Delete") && error.contains(".crump"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2618,21 +3124,6 @@ instrument shared "Shared" stock_drums {
         let store = HistoryStore::open(directory.path()).unwrap();
         let error = store.entry("../../outside").unwrap_err();
         assert!(matches!(error, HistoryError::UnknownEntry(_)));
-    }
-
-    #[test]
-    fn startup_removes_interrupted_atomic_metadata_temps() {
-        let directory = tempdir().unwrap();
-        fs::write(directory.path().join(PROJECT_FILE), SOURCE).unwrap();
-        let store = HistoryStore::open(directory.path()).unwrap();
-        drop(store);
-        let temporary = directory
-            .path()
-            .join(METADATA_DIR)
-            .join("history/entries/.entry.json.tmp-100-1");
-        fs::write(&temporary, b"partial").unwrap();
-        let _recovered = HistoryStore::open(directory.path()).unwrap();
-        assert!(!temporary.exists());
     }
 
     #[test]
@@ -2666,12 +3157,6 @@ instrument shared "Shared" stock_drums {
         let recovered = HistoryStore::open(directory.path()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), changed);
         assert_eq!(recovered.list().unwrap().len(), 2);
-        assert!(
-            !directory
-                .path()
-                .join(METADATA_DIR)
-                .join(SOURCE_TRANSACTION_FILE)
-                .exists()
-        );
+        assert!(recovered.pending_source_transaction().unwrap().is_none());
     }
 }

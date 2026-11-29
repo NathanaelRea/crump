@@ -9,6 +9,7 @@ use std::{
 
 use crate::{
     dsl::parse_project,
+    history::history_directory,
     media::valid_asset_path,
     project::{PROJECT_FILE, ProjectBundle, import_display_path, instrument_library_dir},
 };
@@ -240,9 +241,10 @@ fn candidate_paths(root: &Path, bundle: &ProjectBundle) -> BTreeSet<PathBuf> {
 }
 
 fn history_paths(root: &Path) -> BTreeSet<PathBuf> {
+    let directory = history_directory(root);
     BTreeSet::from([
-        root.join(".crump/state.json"),
-        root.join(".crump/history/committed"),
+        directory.join("history.db"),
+        directory.join("history.db-wal"),
     ])
 }
 

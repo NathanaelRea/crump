@@ -1,6 +1,6 @@
 # Project History and Deterministic Rendering
 
-Crump treats persistence as a correctness boundary. Project source remains authoritative, while declared media is explicit exact-byte Project content. `.crump/` stores append-only actions, exact source snapshots, content-addressed media blobs, committed markers, the Active pointer, and one lock file. Playback and rendering use committed snapshots rather than assuming current disk bytes are valid.
+Project source and declared media remain authoritative. Crump records local publication history in SQLite and preserves the exact source and media bytes used for each Active Revision. Playback and rendering load those preserved bytes.
 
 ## Revision identity
 
@@ -15,31 +15,26 @@ project/
 ├── project.crump
 ├── instruments/*.crump
 └── .crump/
+    ├── .gitignore
     ├── lock
-    ├── state.json
-    └── history/
-        ├── entries/000000000001.json
-        ├── snapshots/<revision>.json
-        ├── assets/<sha256>
-        └── committed/000000000001
+    ├── objects/
+    │   └── ab/cdef…         # exact bytes, addressed by lowercase SHA-256
+    └── history.db
 ```
 
-Do not edit `.crump` by hand. It is intentionally readable for inspection and recovery tooling, not a second authoring surface. Back up the entire Project directory, including `.crump`, if history must travel with source.
+The store writes a `.gitignore` containing exactly `*\n`. Set `CRUMP_HISTORY_DIR` to an absolute path to use a dedicated history directory for this Project. An overridden store records the canonical Project root on first use and refuses to open for any other Project, so a globally exported override fails loudly instead of mixing histories. History is local to the machine. To preserve it in a backup, copy the entire store after closing Crump, along with the Project's source and declared media.
+
+The bundled SQLite database uses WAL, foreign keys, and `PRAGMA user_version` for schema versioning. SQLite may create `history.db-wal` and `history.db-shm` alongside the database while it is open. The database stores entries and their relationships, per-revision tree manifests, the Active entry, and a pending working-file recovery journal. Source and media share the same object store. Each manifest maps Project-relative paths to file kind, hash, and byte length. Crump verifies lengths and hashes when it reads objects.
+
+The old `.crump/history/snapshots` layout must be deleted before opening the Project with this version. Deleting `.crump/` removes local history and its Active pointer.
 
 ## Publication transaction
 
-A publication holds an exclusive Project lock and follows this order:
+A publication holds an exclusive store lock. Crump first recovers any pending working-file transaction, then validates the Candidate and publication provenance. It verifies existing objects or writes new objects through sibling temporary files, syncing the bytes before rename and syncing the containing directory afterward.
 
-1. recover or remove any incomplete prior staging state;
-2. verify the Candidate is fully parsed and valid;
-3. validate provenance (including Agent explanation);
-4. assign the next fixed-width monotonic sequence ID;
-5. verify or persist immutable exact media blobs by content hash, then write and fsync the exact manifest snapshot and History Entry through sibling temporary files;
-6. atomically replace and fsync `state.json` with the provisional new Active pointer;
-7. create and fsync the committed marker as the final commit point; and
-8. release the lock only after those atomic writes have synchronized their containing directories.
+A single SQLite transaction inserts the tree if needed, appends the entry, and updates Active. The database commit makes the entire publication visible. Interruption before the commit preserves the previous Active entry. Any newly written objects without a tree reference can be collected later.
 
-The state-before-marker order is deliberate: if interruption leaves a provisional pointer, startup recovery rolls it back to the newest complete committed entry and discards uncommitted metadata. The visible post-recovery result is the old complete Active state or the new complete state, never a mixture. Temporary source-edit backups are restored or cleaned idempotently.
+Restore and source-edit operations persist a journal of before and after manifests before writing working files. On startup Crump uses the committed Active entry to select and reconcile the before or after state, then clears the journal. The journal references objects by hash.
 
 An invalid Candidate leaves the previous Active pointer unchanged. A publication of a revision that is already Active is a conflict rather than a duplicate action.
 
@@ -52,10 +47,28 @@ Each entry records:
 - RFC 3339 UTC timestamp;
 - Human, Agent, or System actor;
 - concise summary and explanation;
-- optional restore source; and
-- changed source or media paths, added/removed/modified kind, before/after hashes, and changed-line count (`0` for binary media).
+- optional restore source.
 
-`history show` and `history diff` derive readable exact source changes. History is an action log, so multiple entries may intentionally point to the same content revision (for example, restore).
+`history list` and `history show` derive changed paths, before and after hashes, and changed-line counts from the trees. Binary media changes report zero lines. `history diff` derives exact source diffs. History is an action log, so multiple entries may intentionally point to the same content revision (for example, restore).
+
+## Collaboration
+
+Git is the shared history for Project source and media. The self-ignoring
+`.crump/` directory is a local journal. Pulling changes updates the Candidate.
+Publishing those changes still follows the ordinary Candidate-to-Active rules.
+
+Entries record `git_head` and `git_branch` when Git context is available.
+A detached HEAD has a null branch. If adjacent entries record different
+commits, History shows the two SHAs and up to 20 locally available commits
+that touched paths under the Project root. The commit list is computed when
+History is read. The GUI shows the first commit and reveals the list on hover.
+
+Use `crump --project ./song history commit-message` or **Copy Git commit
+message** in the History view to draft a subject and provenance bullets.
+The draft starts after the latest entry at the current HEAD that has a
+later publication. If there is no such baseline, it starts after the
+latest entry at a different known HEAD, or uses up to the last 20
+publications when neither baseline exists. Git commits are a separate action.
 
 ## Restore
 

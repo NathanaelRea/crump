@@ -111,13 +111,14 @@ Use Crump History rather than Git as the musician-facing undo/recovery mechanism
 
 ```bash
 crump --project /path/to/project --json history list
+crump --project /path/to/project --json history commit-message
 crump --project /path/to/project --json history show ENTRY_ID
 crump --project /path/to/project --json history diff ENTRY_ID
 crump --project /path/to/project --json history restore ENTRY_ID \
   --actor "$AGENT_NAME" --explanation "Restore the musician-approved state"
 ```
 
-Restore creates a new entry. Never hand-edit `.crump/history/`, state files, snapshots, locks, or transaction markers.
+Restore creates a new entry. Keep the `.crump/` store local and use Git to share Project files. Use `history commit-message` to draft provenance for a Git commit. Never hand-edit the History database, objects, or lock.
 
 ## Rendering and delivery
 

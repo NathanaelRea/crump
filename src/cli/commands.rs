@@ -909,10 +909,10 @@ fn command_qualify(cli: &Cli, args: &QualifyArgs) -> Result<Success, Failure> {
         ));
     }
     let candidate = load(cli, "qualify")?;
-    let active = {
+    let (active, history_dir) = {
         let store = HistoryStore::open(&candidate.root)
             .map_err(|error| Failure::operational("qualify", "history_error", error))?;
-        store
+        let active = store
             .active_bundle()
             .map_err(|error| Failure::operational("qualify", "history_error", error))?
             .ok_or_else(|| {
@@ -922,7 +922,8 @@ fn command_qualify(cli: &Cli, args: &QualifyArgs) -> Result<Success, Failure> {
                     "Project has no Active Revision; publish a valid Candidate first",
                     json!([]),
                 )
-            })?
+            })?;
+        (active, store.storage_directory().to_owned())
     };
     let project = active.publishable().ok_or_else(|| {
         Failure::blocked(
@@ -982,7 +983,7 @@ fn command_qualify(cli: &Cli, args: &QualifyArgs) -> Result<Success, Failure> {
             } else {
                 candidate.root.join(path)
             };
-            inspect_qualification_output(&candidate, &active, &path)
+            inspect_qualification_output(&candidate, &active, &history_dir, &path)
         })
         .transpose()
         .map_err(|error| {
@@ -1104,6 +1105,16 @@ fn command_qualify(cli: &Cli, args: &QualifyArgs) -> Result<Success, Failure> {
 fn command_history(cli: &Cli, command: &HistoryCommand) -> Result<Success, Failure> {
     let bundle = load(cli, "history")?;
     match command {
+        HistoryCommand::CommitMessage => {
+            let message = open_history(&bundle.root)?
+                .commit_message()
+                .map_err(|error| history_failure("history.commit-message", error))?;
+            Ok(Success {
+                command: "history.commit-message",
+                human: message.clone().unwrap_or_default(),
+                data: json!({ "message": message }),
+            })
+        }
         HistoryCommand::List => {
             let store = open_history(&bundle.root)?;
             let entries = store
@@ -3842,7 +3853,11 @@ fn validate_module_preview_output(project_root: &Path, output: &Path) -> Result<
         .and_then(|parent| fs::canonicalize(parent).ok());
     if project_root.as_ref().is_some_and(|root| {
         output_parent.as_ref().is_some_and(|parent| {
-            parent.starts_with(root.join(".crump")) || parent.starts_with(root.join("media"))
+            let storage = crate::history::history_directory(root);
+            let storage = fs::canonicalize(&storage).unwrap_or(storage);
+            parent.starts_with(root.join(".crump"))
+                || parent.starts_with(root.join("media"))
+                || parent.starts_with(storage)
         }) || output == root.join(crate::project::PROJECT_FILE)
     }) {
         return Err(Failure::blocked(
@@ -4054,9 +4069,11 @@ fn resolved_output_file(path: &Path) -> Result<PathBuf, std::io::Error> {
 fn inspect_qualification_output(
     candidate: &ProjectBundle,
     active: &ProjectBundle,
+    history_dir: &Path,
     output: &Path,
 ) -> Result<PathBuf, std::io::Error> {
     let destination = resolved_output_file(output)?;
+    let storage = fs::canonicalize(history_dir)?;
     for bundle in [candidate, active] {
         let root = fs::canonicalize(&bundle.root)?;
         let history = root.join(".crump");
@@ -4078,6 +4095,8 @@ fn inspect_qualification_output(
             .any(|path| path.starts_with(&destination));
         if root.starts_with(&destination)
             || destination.starts_with(&history)
+            || destination.starts_with(&storage)
+            || storage.starts_with(&destination)
             || overlaps_source
             || overlaps_declared_media
             || overlaps_loaded_media
