@@ -56,7 +56,7 @@ Native Instruments include stock synthesized drums, sampler Instruments, and pol
 
 Routing compiles Tracks, nested Groups, Returns, Sends, named sidechains, and Master into one acyclic graph. Channel processing order, pre/post-fader taps, deterministic fan-in, and convergence latency compensation are explicit. Solo, cue, and transient processor bypass are monitoring state and do not affect source or offline rendering.
 
-Native processors are Utility, EQ, Compressor, Gate/Expander, Delay, Reverb, Saturation, Chorus/Flanger, Crusher, Stutter, Limiter, and the testing/compensation latency processor. Processor settings, durable bypass, ordering, latency, state policy, work, and memory are validated and inspectable. Unknown settings and no-op declarations are rejected.
+Native processors are Utility, EQ, Compressor, Gate/Expander, Transient Shaper, Delay, Reverb, Convolution, Saturation, Chorus/Flanger, Crusher, Stutter, Limiter, and the testing/compensation latency processor. Processor settings, durable bypass, ordering, latency, state policy, work, and memory are validated and inspectable. Unknown settings and no-op declarations are rejected.
 
 Third-party plug-in hosting, user-supplied native extensions, Agent-generated Rust, arbitrary DSP scripting, and live microphone input are unsupported.
 

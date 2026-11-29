@@ -14,10 +14,16 @@ use crate::{
 
 use super::EngineError;
 
+mod harmony;
+
 pub(crate) const MAX_RUNTIME_TRACKS: usize = 32;
 pub(crate) const MAX_TRACK_SCHEDULE_EVENTS: usize = 32_768;
 pub(crate) const MAX_PROJECT_SCHEDULE_EVENTS: usize = 65_536;
 pub(crate) const MAX_EVENTS_AT_ONE_FRAME: usize = 256;
+/// Upper bound on Pattern Events retained while materializing Chords, Variations, and
+/// Arpeggios, summed over every Pattern in the Project including unused and intermediate
+/// lineage members. It is charged before each Pattern's expansion allocates.
+pub(crate) const MAX_MATERIALIZED_PATTERN_EVENTS: usize = 2 * MAX_PROJECT_SCHEDULE_EVENTS;
 
 /// Runtime events for one Track, sorted by deterministic sample-time order.
 #[derive(Debug, Clone)]
@@ -260,9 +266,10 @@ pub(crate) fn compile_schedules(project: &Project) -> Result<Vec<TrackSchedule>,
                 .fade_out
                 .to_frames(project.song.tempo_bpm, project.sample_rate)?;
             let clip_gain = 10.0_f64.powf(clip.gain_db / 20.0) as f32;
+            let canonical = canonical_events(&pattern.events);
             for iteration in 0..iterations {
                 let pattern_offset = pattern.span.checked_mul(iteration)?;
-                for canonical in canonical_events(&pattern.events) {
+                for canonical in &canonical {
                     let event = canonical.event;
                     let source_position = pattern_offset.checked_add(event.at())?;
                     if source_position < clip.source_offset {
@@ -323,7 +330,9 @@ pub(crate) fn compile_schedules(project: &Project) -> Result<Vec<TrackSchedule>,
                             let transformed_pitch = u8::try_from(
                                 i16::from(*pitch).saturating_add(clip.transpose_semitones),
                             )
-                            .map_err(|_| {
+                            .ok()
+                            .filter(|pitch| *pitch <= 127)
+                            .ok_or_else(|| {
                                 EngineError::Compile(format!(
                                     "Clip `{}` transposes a note outside the MIDI pitch domain",
                                     clip.id
@@ -371,6 +380,9 @@ pub(crate) fn compile_schedules(project: &Project) -> Result<Vec<TrackSchedule>,
                                     clip_envelope,
                                 },
                             });
+                        }
+                        PatternEvent::Chord { .. } => {
+                            unreachable!("Chords are expanded before scheduling")
                         }
                         PatternEvent::Sample {
                             mapping,
@@ -487,7 +499,13 @@ pub(crate) fn compile_track_parameter_lock_lanes(
 ) -> Result<BTreeMap<(String, ParameterTarget), Vec<ScheduledParameterLockPoint>>, EngineError> {
     const MAX_PARAMETER_LOCK_POINTS: usize = 8_192;
 
-    let patterns = materialize_patterns(project)?;
+    let patterns: BTreeMap<_, _> = project
+        .song
+        .patterns
+        .iter()
+        .map(|pattern| (pattern.id.as_str(), pattern))
+        .collect();
+    let mut locks_by_pattern = BTreeMap::new();
     let mut lanes = BTreeMap::<(String, ParameterTarget), Vec<AuthoredParameterLockPoint>>::new();
     let mut point_count = 0usize;
     for track in &project.song.tracks {
@@ -495,7 +513,13 @@ pub(crate) fn compile_track_parameter_lock_lanes(
             let pattern = patterns.get(clip.pattern.as_str()).ok_or_else(|| {
                 EngineError::Compile(format!("Clip `{}` references missing Pattern", clip.id))
             })?;
-            if pattern.locks.is_empty() {
+            let locks = match locks_by_pattern.entry(pattern.id.as_str()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(materialize_pattern_locks(pattern, &patterns)?)
+                }
+            };
+            if locks.is_empty() {
                 continue;
             }
             let traversal_end = clip.source_offset.checked_add(clip.duration)?;
@@ -511,7 +535,7 @@ pub(crate) fn compile_track_parameter_lock_lanes(
                 .checked_add(clip.duration)?
                 .min(project.song.end)
                 .to_frames(project.song.tempo_bpm, project.sample_rate)?;
-            let mut locks = pattern.locks.iter().collect::<Vec<_>>();
+            let mut locks = locks.iter().collect::<Vec<_>>();
             locks.sort_by(|left, right| {
                 (&left.at, &left.parameter, &left.id).cmp(&(&right.at, &right.parameter, &right.id))
             });
@@ -633,11 +657,16 @@ pub(crate) fn compile_parameter_lock_lanes(
     Ok(lanes)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+struct MaterializedEvent {
+    event: PatternEvent,
+    generated_key: Option<[u8; 32]>,
+}
+
+#[derive(Debug)]
 struct MaterializedPattern {
     span: MusicalTime,
-    events: Vec<PatternEvent>,
-    locks: Vec<ParameterLock>,
+    events: Vec<MaterializedEvent>,
 }
 
 fn materialize_patterns(
@@ -650,94 +679,190 @@ fn materialize_patterns(
         .map(|pattern| (pattern.id.as_str(), pattern))
         .collect::<BTreeMap<_, _>>();
     let mut materialized = BTreeMap::new();
+    let mut budget = MAX_MATERIALIZED_PATTERN_EVENTS;
     for pattern in &project.song.patterns {
-        let mut visiting = BTreeSet::new();
-        let _ = materialize_pattern(&pattern.id, &authored, &mut materialized, &mut visiting)?;
+        materialize_pattern(
+            project,
+            &pattern.id,
+            &authored,
+            &mut materialized,
+            &mut budget,
+        )?;
     }
     Ok(materialized)
 }
 
-/// The events a Pattern actually plays: its own Events, or for a Pattern Variation the
-/// deterministic transform of its source lineage. Clients use this to preview Variations exactly
-/// as the engine will schedule them; `None` when the lineage cannot be materialized.
+/// Materializes one Pattern's audible Events for the Production Views.
 #[cfg(feature = "gui")]
-pub(crate) fn materialized_pattern_events(
-    project: &Project,
-    id: &str,
-) -> Option<Vec<PatternEvent>> {
+pub(crate) fn materialized_pattern_preview(project: &Project, id: &str) -> Option<Pattern> {
     let authored = project
         .song
         .patterns
         .iter()
         .map(|pattern| (pattern.id.as_str(), pattern))
         .collect::<BTreeMap<_, _>>();
+    let pattern = *authored.get(id)?;
     let mut materialized = BTreeMap::new();
-    let mut visiting = BTreeSet::new();
-    materialize_pattern(id, &authored, &mut materialized, &mut visiting)
-        .ok()
-        .map(|pattern| pattern.events)
+    let mut budget = MAX_MATERIALIZED_PATTERN_EVENTS;
+    materialize_pattern(project, id, &authored, &mut materialized, &mut budget).ok()?;
+    let materialized = materialized.remove(id)?;
+    Some(Pattern {
+        events: materialized
+            .events
+            .into_iter()
+            .map(|event| event.event)
+            .collect(),
+        locks: materialize_pattern_locks(pattern, &authored).ok()?,
+        ..pattern.clone()
+    })
 }
 
 fn materialize_pattern(
+    project: &Project,
     id: &str,
     authored: &BTreeMap<&str, &Pattern>,
     materialized: &mut BTreeMap<String, MaterializedPattern>,
-    visiting: &mut BTreeSet<String>,
-) -> Result<MaterializedPattern, EngineError> {
-    if let Some(pattern) = materialized.get(id) {
-        return Ok(pattern.clone());
-    }
-    if !visiting.insert(id.to_owned()) {
-        return Err(EngineError::Compile(format!(
-            "Pattern Variation lineage contains a cycle at `{id}`"
-        )));
-    }
-    let pattern = authored
-        .get(id)
-        .copied()
-        .ok_or_else(|| EngineError::Compile(format!("missing Pattern `{id}`")))?;
-    let result = if let Some(variation) = &pattern.variation {
-        let source = materialize_pattern(&variation.source, authored, materialized, visiting)?;
-        if source.span != pattern.span {
+    budget: &mut usize,
+) -> Result<(), EngineError> {
+    let mut lineage = Vec::new();
+    let mut visiting = BTreeSet::new();
+    let mut current = id;
+    while !materialized.contains_key(current) {
+        if !visiting.insert(current) {
             return Err(EngineError::Compile(format!(
-                "Pattern Variation `{id}` span differs from source `{}`",
-                variation.source
+                "derived Pattern lineage contains a cycle at `{current}`"
             )));
         }
-        let mut events = Vec::with_capacity(source.events.len());
-        for canonical in canonical_events(&source.events) {
-            let event_seed = variation_event_seed(
-                variation.seed,
-                id,
-                &canonical.semantic_key,
-                canonical.duplicate_ordinal,
-            );
-            if unit_random(event_seed) >= variation.probability {
-                continue;
+        let pattern = authored
+            .get(current)
+            .copied()
+            .ok_or_else(|| EngineError::Compile(format!("missing Pattern `{current}`")))?;
+        lineage.push(pattern);
+        let Some(source) = pattern.source_pattern() else {
+            break;
+        };
+        current = source;
+    }
+    for pattern in lineage.into_iter().rev() {
+        let id = &pattern.id;
+        charge_materialization_budget(pattern, materialized, budget)?;
+        let events = if let Some(source) = pattern.source_pattern() {
+            let source_pattern = &materialized[source];
+            if source_pattern.span != pattern.span {
+                return Err(EngineError::Compile(format!(
+                    "derived Pattern `{id}` span differs from source `{source}`"
+                )));
             }
-            let mut event = canonical.event.clone();
-            transform_variation_event(&mut event, pattern.span, variation)?;
-            events.push(event);
-        }
-        let mut locks = source.locks;
-        for lock in &mut locks {
-            lock.at = transform_variation_time(lock.at, pattern.span, variation)?;
-        }
-        MaterializedPattern {
-            span: pattern.span,
-            events,
-            locks,
+            if let Some(variation) = &pattern.variation {
+                let mut events = Vec::with_capacity(source_pattern.events.len());
+                for canonical in canonical_events(&source_pattern.events) {
+                    let event_seed = variation_event_seed(
+                        variation.seed,
+                        id,
+                        &canonical.semantic_key,
+                        canonical.duplicate_ordinal,
+                    );
+                    if unit_random(event_seed) >= variation.probability {
+                        continue;
+                    }
+                    let mut event = canonical.event.clone();
+                    transform_variation_event(&mut event, pattern.span, variation)?;
+                    events.push(MaterializedEvent {
+                        event,
+                        generated_key: canonical.generated_key,
+                    });
+                }
+                events
+            } else {
+                let arpeggio = pattern.arpeggio.as_ref().expect("derived Pattern");
+                harmony::arpeggiate(project, pattern, arpeggio, &source_pattern.events)?
+            }
+        } else {
+            harmony::expand_chords(pattern)?
+        };
+        materialized.insert(
+            id.clone(),
+            MaterializedPattern {
+                span: pattern.span,
+                events,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Reserves the most Events `pattern` can produce, failing before its expansion allocates.
+fn charge_materialization_budget(
+    pattern: &Pattern,
+    materialized: &BTreeMap<String, MaterializedPattern>,
+    budget: &mut usize,
+) -> Result<(), EngineError> {
+    let bound = if let Some(source) = pattern.source_pattern() {
+        let source_events = materialized
+            .get(source)
+            .map_or(0, |source| source.events.len());
+        match &pattern.arpeggio {
+            // An Arpeggio emits at most one Note per step; invalid step counts fail later.
+            Some(arpeggio) => usize::try_from(arpeggio.step_count(pattern.span).unwrap_or(0))
+                .unwrap_or(usize::MAX),
+            None => source_events,
         }
     } else {
-        MaterializedPattern {
-            span: pattern.span,
-            events: pattern.events.clone(),
-            locks: pattern.locks.clone(),
-        }
+        pattern
+            .events
+            .iter()
+            .map(|event| match event {
+                PatternEvent::Chord { quality, .. } => quality.intervals().len(),
+                _ => 1,
+            })
+            .sum()
     };
-    visiting.remove(id);
-    materialized.insert(id.to_owned(), result.clone());
-    Ok(result)
+    *budget = budget.checked_sub(bound).ok_or_else(|| {
+        EngineError::Compile(format!(
+            "Pattern `{}` exceeds the {MAX_MATERIALIZED_PATTERN_EVENTS}-Event Project \
+             materialization maximum for Chords, Variations, and Arpeggios",
+            pattern.id
+        ))
+    })?;
+    Ok(())
+}
+
+fn materialize_pattern_locks(
+    pattern: &Pattern,
+    authored: &BTreeMap<&str, &Pattern>,
+) -> Result<Vec<ParameterLock>, EngineError> {
+    let mut current = pattern;
+    let mut seen = BTreeSet::new();
+    let mut transforms = Vec::new();
+    while let Some(source) = current.source_pattern() {
+        if !seen.insert(current.id.as_str()) {
+            return Err(EngineError::Compile(format!(
+                "derived Pattern lineage contains a cycle at `{}`",
+                current.id
+            )));
+        }
+        if let Some(variation) = &current.variation {
+            transforms.push((current.span, variation));
+        }
+        let parent = authored
+            .get(source)
+            .copied()
+            .ok_or_else(|| EngineError::Compile(format!("missing source Pattern `{source}`")))?;
+        if current.span != parent.span {
+            return Err(EngineError::Compile(format!(
+                "derived Pattern `{}` span differs from source `{source}`",
+                current.id
+            )));
+        }
+        current = parent;
+    }
+    let mut locks = current.locks.clone();
+    for (span, variation) in transforms.into_iter().rev() {
+        for lock in &mut locks {
+            lock.at = transform_variation_time(lock.at, span, variation)?;
+        }
+    }
+    Ok(locks)
 }
 
 fn transform_variation_event(
@@ -754,8 +879,10 @@ fn transform_variation_event(
             ..
         } => {
             *at = rotated;
-            *pitch =
-                u8::try_from(i16::from(*pitch) + variation.transpose_semitones).map_err(|_| {
+            *pitch = u8::try_from(i32::from(*pitch) + i32::from(variation.transpose_semitones))
+                .ok()
+                .filter(|pitch| *pitch <= 127)
+                .ok_or_else(|| {
                     EngineError::Compile(
                         "Pattern Variation transposes a note outside the MIDI pitch domain"
                             .to_owned(),
@@ -763,6 +890,7 @@ fn transform_variation_event(
                 })?;
             *velocity = (*velocity * variation.velocity_scale).clamp(0.0, 1.0);
         }
+        PatternEvent::Chord { .. } => unreachable!("Chords are expanded before Variations"),
         PatternEvent::Hit { at, velocity, .. } => {
             *at = rotated;
             *velocity = (*velocity * variation.velocity_scale).clamp(0.0, 1.0);
@@ -821,15 +949,19 @@ struct CanonicalEvent<'a> {
     event: &'a PatternEvent,
     semantic_key: [u8; 32],
     duplicate_ordinal: usize,
+    generated_key: Option<[u8; 32]>,
 }
 
-fn canonical_events(events: &[PatternEvent]) -> Vec<CanonicalEvent<'_>> {
+fn canonical_events(events: &[MaterializedEvent]) -> Vec<CanonicalEvent<'_>> {
     let mut canonical = events
         .iter()
         .map(|event| CanonicalEvent {
-            event,
-            semantic_key: event_semantic_key(event),
+            event: &event.event,
+            semantic_key: event
+                .generated_key
+                .unwrap_or_else(|| event_semantic_key(&event.event)),
             duplicate_ordinal: 0,
+            generated_key: event.generated_key,
         })
         .collect::<Vec<_>>();
     canonical.sort_by_key(|event| event.semantic_key);
@@ -864,6 +996,21 @@ fn event_semantic_key(event: &PatternEvent) -> [u8; 32] {
             hasher.update(duration.numerator().to_le_bytes());
             hasher.update(duration.denominator().to_le_bytes());
             hasher.update(velocity.to_bits().to_le_bytes());
+        }
+        PatternEvent::Chord {
+            root,
+            quality,
+            duration,
+            velocity,
+            inversion,
+            ..
+        } => {
+            hasher.update([3, *root]);
+            hasher.update(quality.token().as_bytes());
+            hasher.update(duration.numerator().to_le_bytes());
+            hasher.update(duration.denominator().to_le_bytes());
+            hasher.update(velocity.to_bits().to_le_bytes());
+            hasher.update(inversion.to_le_bytes());
         }
         PatternEvent::Hit {
             voice, velocity, ..
@@ -1042,7 +1189,7 @@ mod tests {
         document.project.expect("Project")
     }
 
-    fn event_signature(event: &ScheduledEvent) -> (u64, u8, u64, u8, u32) {
+    pub(super) fn event_signature(event: &ScheduledEvent) -> (u64, u8, u64, u8, u32) {
         match event.kind {
             RuntimeEvent::NoteOn {
                 note_id,

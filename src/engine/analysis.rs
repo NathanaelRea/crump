@@ -12,7 +12,12 @@ use super::{
     oversampling::{OVERSAMPLING_FACTOR, OVERSAMPLING_FILTER_TAPS, OversamplingInterpolator},
 };
 
-pub(super) const ANALYSIS_SCHEMA: u32 = 3;
+mod sound;
+pub use sound::{EnvelopeAnalysis, FinalizedSoundAnalysis, PitchAnalysis, SpectrumAnalysis};
+use sound::{RMS_BLOCK, SoundAnalyzer};
+
+pub(super) const ANALYSIS_SCHEMA: u32 = 4;
+pub(super) const LEGACY_ANALYSIS_SCHEMA: u32 = 3;
 const SUPPORTED_SAMPLE_RATE: u32 = 48_000;
 const LOUDNESS_STEP_FRAMES: usize = 4_800;
 const MOMENTARY_CHUNKS: usize = 4;
@@ -70,6 +75,9 @@ pub struct FinalizedAudioAnalysis {
     pub non_finite_sample_count: u64,
     /// First frame containing a non-finite sample, when present.
     pub first_non_finite_frame: Option<u64>,
+    /// Mono envelope, spectrum, and pitch, present in finalized analysis schema 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<FinalizedSoundAnalysis>,
 }
 
 /// Streaming stereo 48 kHz analyzer shared by finalized-WAV inspection and offline loudness tools.
@@ -124,8 +132,8 @@ impl AudioAnalyzer {
         }
     }
 
-    /// Consumes one stereo 48 kHz frame.
-    pub(crate) fn push_frame(&mut self, frame_samples: [f32; 2]) {
+    /// Consumes one stereo 48 kHz frame and returns the finite samples used for measurement.
+    pub(crate) fn push_frame(&mut self, frame_samples: [f32; 2]) -> [f32; 2] {
         let frame = self.analyzed_frames;
         self.analyzed_frames = self.analyzed_frames.saturating_add(1);
         let mut decoded = [0.0_f32; 2];
@@ -173,9 +181,10 @@ impl AudioAnalyzer {
             self.unweighted_chunk_energy = 0.0;
             self.chunk_frames = 0;
         }
+        decoded
     }
 
-    /// Flushes true-peak reconstruction and computes all delivery metrics.
+    /// Flushes true-peak reconstruction and computes stereo delivery metrics.
     pub(crate) fn finish(mut self) -> FinalizedAudioAnalysis {
         let reconstruction_flush_frames =
             usize::from(OVERSAMPLING_FILTER_TAPS).div_ceil(usize::from(OVERSAMPLING_FACTOR));
@@ -209,7 +218,7 @@ impl AudioAnalyzer {
         let active_rms_dbfs = active_rms_dbfs(&self.unweighted_chunks);
 
         FinalizedAudioAnalysis {
-            schema_version: ANALYSIS_SCHEMA,
+            schema_version: LEGACY_ANALYSIS_SCHEMA,
             analyzed_frames: self.analyzed_frames,
             sample_peak: self.sample_peak,
             sample_peak_dbfs: amplitude_to_db(self.sample_peak),
@@ -236,12 +245,20 @@ impl AudioAnalyzer {
             clipped_frame_count: self.clipped_frame_count,
             non_finite_sample_count: self.non_finite_sample_count,
             first_non_finite_frame: self.first_non_finite_frame,
+            sound: None,
         }
     }
 }
 
 /// Reopens and analyzes one finalized Crump delivery WAV.
 pub(crate) fn analyze_finalized_wav(path: &Path) -> Result<FinalizedAudioAnalysis, EngineError> {
+    analyze_finalized_wav_with_schema(path, ANALYSIS_SCHEMA)
+}
+
+pub(super) fn analyze_finalized_wav_with_schema(
+    path: &Path,
+    schema_version: u32,
+) -> Result<FinalizedAudioAnalysis, EngineError> {
     let mut reader = hound::WavReader::open(path)?;
     let specification = reader.spec();
     if specification.channels != 2
@@ -254,18 +271,32 @@ pub(crate) fn analyze_finalized_wav(path: &Path) -> Result<FinalizedAudioAnalysi
         ));
     }
 
-    let analyzed_frames = u64::from(reader.duration());
+    let analyzed_frames = reader.duration() as usize;
     let mut samples = reader.samples::<f32>();
     let mut analyzer = AudioAnalyzer::new();
+    let mut sound =
+        (schema_version == ANALYSIS_SCHEMA).then(|| SoundAnalyzer::new(analyzed_frames));
+    let mut mono = [0.0; RMS_BLOCK];
 
-    for _ in 0..analyzed_frames {
-        let left = samples.next().ok_or_else(|| {
-            EngineError::Compile("finalized WAV ended before its declared frame count".to_owned())
-        })??;
-        let right = samples.next().ok_or_else(|| {
-            EngineError::Compile("finalized WAV ended before its declared frame count".to_owned())
-        })??;
-        analyzer.push_frame([left, right]);
+    for start in (0..analyzed_frames).step_by(RMS_BLOCK) {
+        let block = &mut mono[..RMS_BLOCK.min(analyzed_frames - start)];
+        for sample in block.iter_mut() {
+            let left = samples.next().ok_or_else(|| {
+                EngineError::Compile(
+                    "finalized WAV ended before its declared frame count".to_owned(),
+                )
+            })??;
+            let right = samples.next().ok_or_else(|| {
+                EngineError::Compile(
+                    "finalized WAV ended before its declared frame count".to_owned(),
+                )
+            })??;
+            let [left, right] = analyzer.push_frame([left, right]);
+            *sample = (f64::from(left) + f64::from(right)) * 0.5;
+        }
+        if let Some(sound) = &mut sound {
+            sound.push_block(block);
+        }
     }
 
     if let Some(extra) = samples.next() {
@@ -275,7 +306,62 @@ pub(crate) fn analyze_finalized_wav(path: &Path) -> Result<FinalizedAudioAnalysi
         ));
     }
 
-    Ok(analyzer.finish())
+    let mut analysis = analyzer.finish();
+    analysis.schema_version = schema_version;
+    analysis.sound = sound.map(SoundAnalyzer::finish);
+    Ok(analysis)
+}
+
+pub(super) fn finalized_analysis_matches(
+    expected: &FinalizedAudioAnalysis,
+    actual: &FinalizedAudioAnalysis,
+) -> bool {
+    expected.schema_version == actual.schema_version
+        && expected.analyzed_frames == actual.analyzed_frames
+        && close_analysis_value(expected.sample_peak, actual.sample_peak)
+        && close_optional_analysis_value(expected.sample_peak_dbfs, actual.sample_peak_dbfs)
+        && close_analysis_value(expected.true_peak, actual.true_peak)
+        && close_optional_analysis_value(expected.true_peak_dbtp, actual.true_peak_dbtp)
+        && expected.true_peak_oversampling_factor == actual.true_peak_oversampling_factor
+        && expected.true_peak_kernel == actual.true_peak_kernel
+        && expected.loudness_method == actual.loudness_method
+        && close_optional_analysis_value(expected.integrated_lufs, actual.integrated_lufs)
+        && close_optional_analysis_value(
+            expected.maximum_short_term_lufs,
+            actual.maximum_short_term_lufs,
+        )
+        && close_optional_analysis_value(expected.loudness_range_lu, actual.loudness_range_lu)
+        && close_optional_analysis_value(expected.rms_dbfs, actual.rms_dbfs)
+        && close_optional_analysis_value(expected.active_rms_dbfs, actual.active_rms_dbfs)
+        && close_analysis_value(expected.active_rms_gate_dbfs, actual.active_rms_gate_dbfs)
+        && expected.active_rms_method == actual.active_rms_method
+        && expected
+            .dc_offset
+            .into_iter()
+            .zip(actual.dc_offset)
+            .all(|(expected, actual)| close_analysis_value(expected, actual))
+        && expected.clipped_sample_count == actual.clipped_sample_count
+        && expected.clipped_frame_count == actual.clipped_frame_count
+        && expected.non_finite_sample_count == actual.non_finite_sample_count
+        && expected.first_non_finite_frame == actual.first_non_finite_frame
+        && match (&expected.sound, &actual.sound) {
+            (Some(expected), Some(actual)) => expected.matches(actual),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+fn close_optional_analysis_value(expected: Option<f64>, actual: Option<f64>) -> bool {
+    match (expected, actual) {
+        (Some(expected), Some(actual)) => close_analysis_value(expected, actual),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn close_analysis_value(expected: f64, actual: f64) -> bool {
+    let scale = expected.abs().max(actual.abs()).max(1.0);
+    (expected - actual).abs() <= f64::EPSILON * 16.0 * scale
 }
 
 fn amplitude_to_db(amplitude: f64) -> Option<f64> {
@@ -649,6 +735,10 @@ mod tests {
         let steady_active = steady_analysis.active_rms_dbfs.expect("steady active rms");
         assert!((steady_rms - (-20.0)).abs() < 1.0e-5, "{steady_rms}");
         assert!((steady_active - (-20.0)).abs() < 1.0e-5, "{steady_active}");
+        let sound = steady_analysis.sound.expect("finalized mono analysis");
+        assert!(sound.envelope.onset_seconds.is_none());
+        assert!(sound.spectrum.centroid_mean_hz.is_none());
+        assert!(sound.pitch.voiced_fraction.is_none());
 
         // 4 seconds sounding followed by 4 seconds of silence vs 16 seconds of silence:
         // whole-file RMS drops sharply with added silence, while active RMS is unchanged.

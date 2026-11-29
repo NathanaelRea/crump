@@ -21,6 +21,7 @@ pub(super) enum ProcessorState {
     Eq(Vec<StereoBiquad>),
     Compressor(CompressorState),
     Gate(GateState),
+    TransientShaper(TransientShaperState),
     Delay(DelayState),
     Convolution(Box<ConvolutionState>),
     Reverb(ReverbState),
@@ -43,6 +44,9 @@ impl ProcessorRuntime {
                 ProcessorState::Compressor(CompressorState::new())
             }
             ProcessorConfig::Gate { .. } => ProcessorState::Gate(GateState::new()),
+            ProcessorConfig::TransientShaper { .. } => {
+                ProcessorState::TransientShaper(TransientShaperState::new(program.sample_rate))
+            }
             ProcessorConfig::Delay { maximum_frames, .. } => {
                 ProcessorState::Delay(DelayState::new(*maximum_frames))
             }
@@ -182,6 +186,26 @@ impl ProcessorRuntime {
                 hysteresis.value(controls),
                 *rms,
                 mix.value(controls),
+                self.program.sample_rate,
+            ),
+            (
+                ProcessorConfig::TransientShaper {
+                    attack,
+                    sustain,
+                    fast,
+                    slow,
+                    mix,
+                    output,
+                },
+                ProcessorState::TransientShaper(state),
+            ) => state.process(
+                sample,
+                attack.value(controls),
+                sustain.value(controls),
+                fast.value(controls),
+                slow.value(controls),
+                mix.value(controls),
+                output.value(controls),
                 self.program.sample_rate,
             ),
             (
@@ -395,6 +419,7 @@ impl ProcessorRuntime {
             ProcessorState::Eq(states) => states.fill(StereoBiquad::default()),
             ProcessorState::Compressor(state) => state.reset(),
             ProcessorState::Gate(state) => state.reset(),
+            ProcessorState::TransientShaper(state) => state.reset(),
             ProcessorState::Delay(state) => state.reset(),
             ProcessorState::Convolution(state) => state.reset(),
             ProcessorState::Reverb(state) => state.reset(),
@@ -502,6 +527,7 @@ impl ProcessorRuntime {
             ProcessorState::Utility
             | ProcessorState::Compressor(_)
             | ProcessorState::Gate(_)
+            | ProcessorState::TransientShaper(_)
             | ProcessorState::Crusher(_)
             | ProcessorState::Latency => {}
         }

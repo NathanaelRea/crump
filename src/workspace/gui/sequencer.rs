@@ -89,7 +89,14 @@ pub(super) fn event_grid(ui: &mut Ui, cx: &mut Cx<'_>) {
         cx.send(Action::NoteOff { key });
     }
 
-    let selected = clamp_index(app.selected_event, pattern.events.len());
+    let source = pattern.source_pattern();
+    let preview = source.and_then(|_| cx.state.pattern_preview(app, &pattern.id));
+    let pattern = preview.as_deref().unwrap_or(pattern);
+    let selected = if source.is_none() {
+        clamp_index(app.selected_event, pattern.events.len())
+    } else {
+        usize::MAX
+    };
     let is_looping_pattern = app.audition_loop.as_deref() == Some(pattern.id.as_str());
 
     // ── Slim 30px Sequencer Header Bar ──
@@ -223,6 +230,15 @@ pub(super) fn event_grid(ui: &mut Ui, cx: &mut Cx<'_>) {
             });
         });
 
+    if let Some(source) = source {
+        let kind = if pattern.arpeggio.is_some() {
+            "Arpeggio"
+        } else {
+            "Variation"
+        };
+        ui.label(format!("{kind} from {source} · edit in source"));
+    }
+
     // Optional right-docked Event List inspector when toggled on
     if cx.state.event_table_open {
         egui::SidePanel::right("crump-event-list-drawer")
@@ -257,7 +273,7 @@ pub(super) fn event_grid(ui: &mut Ui, cx: &mut Cx<'_>) {
                 && !pattern
                     .events
                     .iter()
-                    .any(|e| matches!(e, PatternEvent::Note { .. }));
+                    .any(|e| e.note_pitches().next().is_some());
             // Every row keeps a readable minimum height; when they outgrow the pane it scrolls
             // vertically instead of clipping the lowest notes or lanes.
             let row_count = build_roll_rows(pattern).0.len();
@@ -304,6 +320,23 @@ fn event_compact_summary(ev: &PatternEvent, meter: crate::time::Meter) -> String
         } => format!(
             "{} @ {} len {} vel {:.0}%",
             crate::model::format_pitch(*pitch),
+            theme::format_bar_beat(at.as_f64(), meter),
+            duration,
+            velocity * 100.0
+        ),
+        PatternEvent::Chord {
+            at,
+            root,
+            quality,
+            duration,
+            velocity,
+            inversion,
+            ..
+        } => format!(
+            "{} {} inv {} @ {} len {} vel {:.0}%",
+            crate::model::format_pitch(*root),
+            quality.token(),
+            inversion,
             theme::format_bar_beat(at.as_f64(), meter),
             duration,
             velocity * 100.0
@@ -357,7 +390,7 @@ impl RollRow {
 
     fn matches(&self, event: &PatternEvent) -> bool {
         match (self, event) {
-            (Self::Pitch(p), PatternEvent::Note { pitch, .. }) => p == pitch,
+            (Self::Pitch(p), _) => event.note_pitches().any(|pitch| pitch == *p),
             (Self::Drum(v, _), PatternEvent::Hit { voice, .. }) => v == voice,
             (Self::Sample(m), PatternEvent::Sample { mapping, .. }) => m == mapping,
             _ => false,
@@ -369,7 +402,7 @@ fn build_roll_rows(pattern: &Pattern) -> (Vec<RollRow>, bool) {
     let has_notes = pattern
         .events
         .iter()
-        .any(|e| matches!(e, PatternEvent::Note { .. }));
+        .any(|e| e.note_pitches().next().is_some());
     let has_hits = pattern
         .events
         .iter()
@@ -378,11 +411,9 @@ fn build_roll_rows(pattern: &Pattern) -> (Vec<RollRow>, bool) {
     if has_notes {
         let mut min_p = 127_u8;
         let mut max_p = 0_u8;
-        for ev in &pattern.events {
-            if let PatternEvent::Note { pitch, .. } = ev {
-                min_p = min_p.min(*pitch);
-                max_p = max_p.max(*pitch);
-            }
+        for pitch in pattern.events.iter().flat_map(PatternEvent::note_pitches) {
+            min_p = min_p.min(pitch);
+            max_p = max_p.max(pitch);
         }
         // Padding stays within C1..C7, but every authored pitch is always shown, however
         // low or high (MIDI 0..127).
@@ -752,10 +783,17 @@ fn piano_roll_canvas(
 
     // Paint note blocks & crisp studio drum hit diamonds/pads
     let mut blocks: Vec<(usize, Rect, f32, bool)> = Vec::with_capacity(pattern.events.len());
-    for (idx, ev) in pattern.events.iter().enumerate() {
-        let Some(row_idx) = rows.iter().position(|r| r.matches(ev)) else {
-            continue;
-        };
+    let event_rows = pattern
+        .events
+        .iter()
+        .enumerate()
+        .flat_map(|(index, event)| {
+            rows.iter()
+                .enumerate()
+                .filter(move |(_, row)| row.matches(event))
+                .map(move |(row, _)| (index, event, row))
+        });
+    for (idx, ev, row_idx) in event_rows {
         let top = grid_rect.top() + row_idx as f32 * row_h;
         let at_q = ev.at().as_f64();
         let active_now = event_is_active(app, &pattern.id, ev);
@@ -822,14 +860,21 @@ fn piano_roll_canvas(
                 blocks.push((idx, block, block.right(), false));
             }
             PatternEvent::Note {
-                pitch,
-                duration,
-                velocity,
-                ..
+                duration, velocity, ..
+            }
+            | PatternEvent::Chord {
+                duration, velocity, ..
             } => {
+                let RollRow::Pitch(pitch) = rows[row_idx] else {
+                    continue;
+                };
                 let dur_q = duration.as_f64().max(0.125);
                 let vel = *velocity as f32;
-                let base_color = theme::ACCENT_AMBER;
+                let base_color = if matches!(ev, PatternEvent::Chord { .. }) {
+                    theme::ACCENT_VIOLET
+                } else {
+                    theme::ACCENT_AMBER
+                };
                 let left = x_of(at_q);
                 let right = x_of(at_q + dur_q).max(left + 10.0);
                 let block = Rect::from_min_max(
@@ -875,7 +920,7 @@ fn piano_roll_canvas(
                         .text(
                             Pos2::new(block.left() + 5.0, block.center().y),
                             Align2::LEFT_CENTER,
-                            crate::model::format_pitch(*pitch),
+                            crate::model::format_pitch(pitch),
                             FontId::monospace(9.5),
                             theme::BG_WELL,
                         );
@@ -937,7 +982,8 @@ fn piano_roll_canvas(
     }
 
     // Live translucent note/hit drag & resize ghost + vertical cyan snap guide
-    if let Some((idx, is_resize, live_at, live_row_delta, live_dur)) = cx.state.note_drag
+    if pattern.source_pattern().is_none()
+        && let Some((idx, is_resize, live_at, live_row_delta, live_dur)) = cx.state.note_drag
         && let Some(ev) = pattern.events.get(idx)
         && let Some(orig_row) = rows.iter().position(|r| r.matches(ev))
     {
@@ -1013,6 +1059,10 @@ fn piano_roll_canvas(
             ruler_rect.top()..=grid_rect.bottom(),
             Stroke::new(1.8_f32, theme::ACCENT_AMBER),
         );
+    }
+
+    if pattern.source_pattern().is_some() {
+        return;
     }
 
     // Hover cursor feedback (ResizeHorizontal on melodic right edge, Grab on note body)
@@ -1125,9 +1175,9 @@ fn piano_roll_canvas(
         cx.send(Action::SelectEvent(*idx));
         let is_resize = *resizable && (origin.x - right_x).abs() <= 6.0 && block.width() >= 14.0;
         let orig_dur = match ev {
-            PatternEvent::Note { duration, .. } | PatternEvent::Sample { duration, .. } => {
-                duration.as_f64()
-            }
+            PatternEvent::Note { duration, .. }
+            | PatternEvent::Chord { duration, .. }
+            | PatternEvent::Sample { duration, .. } => duration.as_f64(),
             PatternEvent::Hit { .. } => 0.25,
         };
         cx.state.note_drag = Some((*idx, is_resize, ev.at().as_f64(), 0, orig_dur));
@@ -1155,7 +1205,9 @@ fn piano_roll_canvas(
             } else {
                 q.clamp(0.0, (span - 0.0625).max(0.0))
             };
-            if let Some(orig_row) = rows.iter().position(|r| r.matches(ev)) {
+            if !matches!(ev, PatternEvent::Chord { .. })
+                && let Some(orig_row) = rows.iter().position(|r| r.matches(ev))
+            {
                 let target_row = (((pos.y - grid_rect.top()) / row_h).floor() as i32)
                     .clamp(0, rows.len().saturating_sub(1) as i32);
                 *live_row_delta = target_row - orig_row as i32;
@@ -1266,6 +1318,7 @@ fn velocity_and_locks_lane(
     canvas_w: f32,
     height: f32,
 ) {
+    let editable = pattern.source_pattern().is_none();
     let span = pattern.span.as_f64().max(1.0);
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(canvas_w, height), Sense::click_and_drag());
@@ -1304,7 +1357,11 @@ fn velocity_and_locks_lane(
     painter.text(
         Pos2::new(gutter.left() + 8.0, gutter.top() + 24.0),
         Align2::LEFT_TOP,
-        "Drag to sculpt",
+        if editable {
+            "Drag to sculpt"
+        } else {
+            "Read only"
+        },
         FontId::proportional(8.5),
         theme::TEXT_MUTED,
     );
@@ -1317,16 +1374,6 @@ fn velocity_and_locks_lane(
             theme::ACCENT_VIOLET,
         );
     }
-    if pattern.variation.is_some() {
-        painter.text(
-            Pos2::new(gutter.left() + 8.0, gutter.bottom() - 8.0),
-            Align2::LEFT_BOTTOM,
-            "Variation",
-            FontId::proportional(9.0),
-            theme::ACCENT_CYAN,
-        );
-    }
-
     // Horizontal 25% / 50% / 75% reference lines
     for frac in [0.25, 0.5, 0.75] {
         let y = lane.bottom() - lane.height() * frac;
@@ -1369,16 +1416,21 @@ fn velocity_and_locks_lane(
     let mut stem_xs: Vec<f32> = Vec::with_capacity(pattern.events.len());
     for (idx, ev) in pattern.events.iter().enumerate() {
         let at_q = ev.at().as_f64();
-        let same_before = pattern.events[..idx]
-            .iter()
-            .filter(|other| (other.at().as_f64() - at_q).abs() < 0.005)
-            .count();
+        let same_before = if editable {
+            pattern.events[..idx]
+                .iter()
+                .filter(|other| (other.at().as_f64() - at_q).abs() < 0.005)
+                .count()
+        } else {
+            0
+        };
         let x = x_of(at_q) + 3.0 + (same_before as f32 * 4.5);
         stem_xs.push(x.min(lane.right() - 4.0));
     }
 
     // Interactive velocity sculpting: commits EVERY swept event on release (never drops previous!)
-    if (response.clicked() || response.dragged())
+    if editable
+        && (response.clicked() || response.dragged())
         && let Some(pos) = response.interact_pointer_pos()
         && lane.contains(pos)
     {
@@ -1403,7 +1455,7 @@ fn velocity_and_locks_lane(
             }
         }
     }
-    if response.drag_stopped() {
+    if editable && response.drag_stopped() {
         for idx in 0..pattern.events.len() {
             let key = format!("vel-{}-{idx}", pattern.id);
             if let Some(vel) = cx.state.take_drag_preview(&key) {
@@ -1420,6 +1472,7 @@ fn velocity_and_locks_lane(
     for (idx, ev) in pattern.events.iter().enumerate() {
         let base_vel = match ev {
             PatternEvent::Note { velocity, .. }
+            | PatternEvent::Chord { velocity, .. }
             | PatternEvent::Hit { velocity, .. }
             | PatternEvent::Sample { velocity, .. } => *velocity,
         };
@@ -1435,6 +1488,7 @@ fn velocity_and_locks_lane(
                 PatternEvent::Hit { voice, .. } => theme::drum_voice_color(*voice),
                 PatternEvent::Sample { .. } => theme::ACCENT_CYAN,
                 PatternEvent::Note { .. } => theme::ACCENT_AMBER,
+                PatternEvent::Chord { .. } => theme::ACCENT_VIOLET,
             }
         };
         painter.vline(
@@ -1452,6 +1506,7 @@ fn velocity_and_locks_lane(
 
 fn event_inspector_table(ui: &mut Ui, cx: &mut Cx<'_>, pattern: &Pattern, selected: usize) {
     let app = cx.app;
+    let editable = pattern.source_pattern().is_none();
     ui.label(
         RichText::new("EVENT LIST")
             .size(10.5)
@@ -1469,7 +1524,7 @@ fn event_inspector_table(ui: &mut Ui, cx: &mut Cx<'_>, pattern: &Pattern, select
             ("Vel", 54.0),
         ],
         pattern.events.len(),
-        Some(selected),
+        editable.then_some(selected),
         |index| {
             let ev = &pattern.events[index];
             let (what, dur, vel) = match ev {
@@ -1480,6 +1535,23 @@ fn event_inspector_table(ui: &mut Ui, cx: &mut Cx<'_>, pattern: &Pattern, select
                     ..
                 } => (
                     crate::model::format_pitch(*pitch),
+                    duration.to_string(),
+                    *velocity,
+                ),
+                PatternEvent::Chord {
+                    root,
+                    quality,
+                    inversion,
+                    duration,
+                    velocity,
+                    ..
+                } => (
+                    format!(
+                        "{} {} / {}",
+                        crate::model::format_pitch(*root),
+                        quality.token(),
+                        inversion
+                    ),
                     duration.to_string(),
                     *velocity,
                 ),
@@ -1511,7 +1583,9 @@ fn event_inspector_table(ui: &mut Ui, cx: &mut Cx<'_>, pattern: &Pattern, select
             ]
         },
     );
-    apply_row_click(cx, click, selected);
+    if editable {
+        apply_row_click(cx, click, selected);
+    }
 }
 
 // ── Visual Interactive 2D Automation Curve Editor ───────────────────────────

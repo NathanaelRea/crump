@@ -102,7 +102,10 @@ pub(super) const fn drum_voice_color(voice: crate::model::DrumVoice) -> Color32 
 pub(super) const fn processor_color(kind: ProcessorKind) -> Color32 {
     match kind {
         ProcessorKind::Eq => ACCENT_CYAN,
-        ProcessorKind::Compressor | ProcessorKind::Gate | ProcessorKind::Limiter => ACCENT_AMBER,
+        ProcessorKind::Compressor
+        | ProcessorKind::Gate
+        | ProcessorKind::TransientShaper
+        | ProcessorKind::Limiter => ACCENT_AMBER,
         ProcessorKind::Delay
         | ProcessorKind::Convolution
         | ProcessorKind::Reverb
@@ -121,6 +124,7 @@ pub(super) const fn processor_title(kind: ProcessorKind) -> &'static str {
         ProcessorKind::Eq => "Equalizer",
         ProcessorKind::Compressor => "Compressor",
         ProcessorKind::Gate => "Gate",
+        ProcessorKind::TransientShaper => "Transient Shaper",
         ProcessorKind::Delay => "Delay",
         ProcessorKind::Reverb => "Reverb",
         ProcessorKind::Convolution => "Convolution",
@@ -172,7 +176,8 @@ pub(super) const fn node_color(kind: NodeKind) -> Color32 {
         | NodeKind::Math
         | NodeKind::StereoMath
         | NodeKind::ToAudio
-        | NodeKind::ToControl => Color32::from_rgb(86, 182, 139),
+        | NodeKind::ToControl
+        | NodeKind::ToHertz => Color32::from_rgb(86, 182, 139),
     }
 }
 
@@ -212,6 +217,7 @@ pub(super) const fn node_kind_label(kind: NodeKind) -> &'static str {
         NodeKind::Shaper => "Shaper",
         NodeKind::ToAudio => "To Audio",
         NodeKind::ToControl => "To Control",
+        NodeKind::ToHertz => "To Hertz",
         NodeKind::DcBlock => "DC Block",
         NodeKind::LinearPhaseLowpass => "LP Lowpass",
         NodeKind::Biquad => "Biquad",

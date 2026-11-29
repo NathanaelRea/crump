@@ -7,6 +7,7 @@
 use std::{
     collections::BTreeMap,
     process::Command,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -79,6 +80,9 @@ fn style(ctx: &egui::Context) {
 
 /// Window-only state: nothing here is part of the workspace session.
 struct UiState {
+    /// Materialized previews shared by the Event Grid and Timeline for the current source revision.
+    pattern_previews_revision: Option<RevisionId>,
+    pattern_previews: BTreeMap<String, Option<Arc<crate::model::Pattern>>>,
     /// The selection each table last scrolled to, so a table follows keyboard selection without
     /// fighting the scroll wheel.
     scrolled: BTreeMap<&'static str, usize>,
@@ -171,6 +175,8 @@ struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            pattern_previews_revision: None,
+            pattern_previews: BTreeMap::new(),
             scrolled: BTreeMap::new(),
             commit_draft: None,
             modal_input: None,
@@ -224,6 +230,25 @@ impl Default for UiState {
 }
 
 impl UiState {
+    fn pattern_preview(
+        &mut self,
+        app: &Workspace,
+        pattern_id: &str,
+    ) -> Option<Arc<crate::model::Pattern>> {
+        if self.pattern_previews_revision.as_ref() != Some(&app.bundle.revision) {
+            self.pattern_previews.clear();
+            self.pattern_previews_revision = Some(app.bundle.revision.clone());
+        }
+        let project = app.bundle.project.as_ref()?;
+        self.pattern_previews
+            .entry(pattern_id.to_owned())
+            .or_insert_with(|| {
+                crate::engine::schedule::materialized_pattern_preview(project, pattern_id)
+                    .map(Arc::new)
+            })
+            .clone()
+    }
+
     /// The value a control shows instead of the session's: a drag in progress, or a value it
     /// committed whose edit has not reloaded yet.
     fn drag_preview(&self, key: &str) -> Option<f64> {

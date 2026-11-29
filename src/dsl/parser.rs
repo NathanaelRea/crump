@@ -1,7 +1,7 @@
 //! Semantic parser for Crump's deliberately small first-release language.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -9,8 +9,9 @@ use std::{
 use crate::{
     diagnostic::{Diagnostic, Diagnostics, SourceLocation},
     model::{
-        AutomationInterpolation, AutomationLane, AutomationPoint, ChannelRef, ChannelStrip, Clip,
-        ClipMode, ClipSites, Connection, ControlPolarity, DrumVoice, Endpoint, EnvelopeDetector,
+        ArpeggioMode, ArpeggioPattern, ArpeggioSites, AutomationInterpolation, AutomationLane,
+        AutomationPoint, ChannelRef, ChannelStrip, ChordEventSites, ChordQuality, Clip, ClipMode,
+        ClipSites, Connection, ControlPolarity, DrumVoice, Endpoint, EnvelopeDetector,
         EnvelopeFollowerRoute, FaceplateControl, FormantPolicy, GeneratedAssetProvenance,
         GlideMode, Graph, GraphDomain, GraphNode, GrooveSites, GrooveTemplate, Group, Instrument,
         InstrumentKind, InstrumentModulationRate, InstrumentModulationRoute,
@@ -29,7 +30,7 @@ use crate::{
         Voicing, VoicingMode, WavetableAssetDefinition, WavetableMorph, WavetableNormalization,
         parse_pitch,
     },
-    time::{Meter, MusicalTime, parse_musical_time, parse_seconds},
+    time::{Meter, MusicalTime, parse_musical_time, parse_rational, parse_seconds},
 };
 
 use super::syntax::{Statement, Token, TokenKind, parse_statements};
@@ -2680,11 +2681,19 @@ impl Parser<'_> {
     }
 
     fn parse_pattern(&mut self, statement: &Statement, meter: Meter) -> Option<Pattern> {
-        if statement.tokens.len() == 5 && statement.tokens[3].value == "from" {
-            return self.parse_pattern_variation(statement, meter);
+        if statement.tokens.len() == 5 {
+            match statement.tokens[3].value.as_str() {
+                "from" => return self.parse_pattern_variation(statement, meter),
+                "arp" => return self.parse_arpeggio_pattern(statement, meter),
+                _ => {}
+            }
         }
         if statement.tokens.len() != 3 {
-            self.error_at("CRP180", "pattern syntax is `pattern id span {`", statement);
+            self.error_at(
+                "CRP180",
+                "Pattern header is `pattern ID SPAN`, `pattern ID SPAN from SOURCE`, or `pattern ID SPAN arp SOURCE` followed by a block",
+                statement,
+            );
             return None;
         }
         let span = self.parse_time(&statement.tokens[2], meter)?;
@@ -2732,6 +2741,7 @@ impl Parser<'_> {
                         });
                     }
                 }
+                Some("chord") => events.extend(self.parse_chord(child, meter)),
                 Some("hit") => {
                     if child.tokens.len() != 4 {
                         self.error_at(
@@ -2967,6 +2977,140 @@ impl Parser<'_> {
             events,
             locks,
             variation: None,
+            arpeggio: None,
+            location: statement.location(self.file, self.source),
+        })
+    }
+
+    fn parse_chord(&mut self, statement: &Statement, meter: Meter) -> Option<PatternEvent> {
+        let tokens = &statement.tokens;
+        if !(tokens.len() == 6 || (tokens.len() == 8 && tokens[6].value == "inversion"))
+            || !statement.children.is_empty()
+        {
+            self.error_at(
+                "CRP238",
+                "chord syntax is `chord at root quality duration velocity [inversion N]`",
+                statement,
+            );
+            return None;
+        }
+        let at = self.parse_time(&tokens[1], meter)?;
+        let root = self.parse_pitch_token(&tokens[2])?;
+        let Some(quality) = ChordQuality::from_token(&tokens[3].value) else {
+            self.token_error(
+                "CRP239",
+                format!("unknown chord quality `{}`", tokens[3].value),
+                &tokens[3],
+            );
+            return None;
+        };
+        let duration = self.parse_time(&tokens[4], meter)?;
+        let velocity = self.parse_ratio(&tokens[5])?;
+        let inversion = match tokens.get(7) {
+            Some(token) => self.parse_u64_token(token, "chord inversion")?,
+            None => 0,
+        };
+        Some(PatternEvent::Chord {
+            at,
+            root,
+            quality,
+            duration,
+            velocity,
+            inversion,
+            sites: Box::new(ChordEventSites {
+                site: ValueSite::new(
+                    self.file.to_path_buf(),
+                    statement.start,
+                    statement.end,
+                    self.source[statement.start..statement.end].to_owned(),
+                ),
+                at: self.site(&tokens[1]),
+                root: self.site(&tokens[2]),
+                quality: self.site(&tokens[3]),
+                duration: self.site(&tokens[4]),
+                velocity: self.site(&tokens[5]),
+                inversion: tokens.get(7).map(|token| self.site(token)),
+            }),
+        })
+    }
+
+    fn parse_arpeggio_pattern(&mut self, statement: &Statement, meter: Meter) -> Option<Pattern> {
+        const DIRECTIVES: [&str; 5] = ["mode", "rate", "gate", "octaves", "seed"];
+
+        let span = self.parse_time(&statement.tokens[2], meter)?;
+        let mut directives = BTreeMap::new();
+        for directive in &statement.children {
+            let Some(keyword) = directive.keyword() else {
+                continue;
+            };
+            if !DIRECTIVES.contains(&keyword)
+                || directive.tokens.len() != 2
+                || !directive.children.is_empty()
+                || directives.insert(keyword, &directive.tokens[1]).is_some()
+            {
+                self.error_at(
+                    "CRP240",
+                    format!("invalid or duplicate Arpeggio Pattern directive `{keyword}`"),
+                    directive,
+                );
+            }
+        }
+        let missing: Vec<_> = DIRECTIVES
+            .into_iter()
+            .filter(|key| !directives.contains_key(key))
+            .collect();
+        if !missing.is_empty() {
+            self.error_at(
+                "CRP240",
+                format!(
+                    "Arpeggio Pattern is missing required directives: {}",
+                    missing.join(", ")
+                ),
+                statement,
+            );
+            return None;
+        }
+        let [mode, rate, gate, octaves, seed] = DIRECTIVES.map(|key| directives[key]);
+        let Some(arp_mode) = ArpeggioMode::from_token(&mode.value) else {
+            self.token_error(
+                "CRP241",
+                format!("unknown arpeggio mode `{}`", mode.value),
+                mode,
+            );
+            return None;
+        };
+        let gate_ratio = match parse_rational(&gate.value) {
+            Ok(value) => value,
+            Err(error) => {
+                self.token_error(
+                    "CRP242",
+                    format!("invalid arpeggio gate ratio: {error}"),
+                    gate,
+                );
+                return None;
+            }
+        };
+        Some(Pattern {
+            id: statement.tokens[1].value.clone(),
+            span,
+            span_site: self.site(&statement.tokens[2]),
+            events: Vec::new(),
+            locks: Vec::new(),
+            variation: None,
+            arpeggio: Some(ArpeggioPattern {
+                source: statement.tokens[4].value.clone(),
+                mode: arp_mode,
+                rate: self.parse_time(rate, meter)?,
+                gate: gate_ratio,
+                octaves: self.parse_u64_token(octaves, "arpeggio octaves")?,
+                seed: self.parse_u64_token(seed, "arpeggio seed")?,
+                sites: ArpeggioSites {
+                    source: self.site(&statement.tokens[4]),
+                    rate: self.site(rate),
+                    gate: self.site(gate),
+                    octaves: self.site(octaves),
+                },
+            }),
             location: statement.location(self.file, self.source),
         })
     }
@@ -3099,6 +3243,7 @@ impl Parser<'_> {
                     seed: seed_site,
                 },
             }),
+            arpeggio: None,
             location: statement.location(self.file, self.source),
         })
     }
@@ -3548,7 +3693,7 @@ impl Parser<'_> {
         if statement.tokens.len() != 3 {
             self.error_at(
                 "CRP220",
-                "processor syntax is `processor id utility|eq|compressor|gate|delay|reverb|saturation|modulation_delay|crusher|stutter|limiter|latency {`",
+                "processor syntax is `processor id utility|eq|compressor|gate|transient_shaper|delay|reverb|convolution|saturation|modulation_delay|crusher|stutter|limiter|latency {`",
                 statement,
             );
             return None;

@@ -221,6 +221,15 @@ const GATE_SETTINGS: &[SettingDescriptor] = &[
     continuous("mix", Unit::Ratio, 0.0, 1.0, 1.0),
 ];
 
+const TRANSIENT_SHAPER_SETTINGS: &[SettingDescriptor] = &[
+    continuous("attack", Unit::Decibels, -24.0, 24.0, 0.0),
+    continuous("sustain", Unit::Decibels, -24.0, 24.0, 0.0),
+    continuous("fast", Unit::Seconds, 0.000_1, 0.01, 0.001),
+    continuous("slow", Unit::Seconds, 0.02, 0.2, 0.05),
+    continuous("mix", Unit::Ratio, 0.0, 1.0, 1.0),
+    continuous("output", Unit::Decibels, -24.0, 24.0, 0.0),
+];
+
 const DELAY_SETTINGS: &[SettingDescriptor] = &[
     continuous("time", Unit::Seconds, 1.0 / 48_000.0, 4.0, 0.25),
     choice("tempo_sync", BOOLEAN_CHOICES, "false"),
@@ -313,6 +322,7 @@ pub(crate) const fn descriptors(kind: ProcessorKind) -> &'static [SettingDescrip
         ProcessorKind::Eq => EQ_SETTINGS,
         ProcessorKind::Compressor => COMPRESSOR_SETTINGS,
         ProcessorKind::Gate => GATE_SETTINGS,
+        ProcessorKind::TransientShaper => TRANSIENT_SHAPER_SETTINGS,
         ProcessorKind::Delay => DELAY_SETTINGS,
         ProcessorKind::Reverb => REVERB_SETTINGS,
         ProcessorKind::Convolution => CONVOLUTION_SETTINGS,
@@ -766,6 +776,11 @@ pub(crate) fn resolve_settings(
                 push_descriptor(&mut resolved, processor, key)?;
             }
         }
+        ProcessorKind::TransientShaper => {
+            for descriptor in TRANSIENT_SHAPER_SETTINGS {
+                push_descriptor(&mut resolved, processor, descriptor.key)?;
+            }
+        }
         ProcessorKind::Delay => {
             let tempo_sync = setting_literal(processor, "tempo_sync") == Some("true");
             if tempo_sync {
@@ -935,6 +950,7 @@ mod tests {
             ProcessorKind::Eq,
             ProcessorKind::Compressor,
             ProcessorKind::Gate,
+            ProcessorKind::TransientShaper,
             ProcessorKind::Delay,
             ProcessorKind::Reverb,
             ProcessorKind::Convolution,

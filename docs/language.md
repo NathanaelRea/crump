@@ -438,7 +438,7 @@ Graph Nodes:
 | `noise` | — | `audio` | `level` |
 | `exciter` | `gate`, `velocity` | mono `audio` | impact/collisions/texture kind, contact time, hardness, collision rate, gesture duration/attack, level |
 | `modal_bank` | mono `audio`, `pitch`, `gate` | mono `audio` | imported acoustic profile, maximum modes, key tracking, decay scale, brightness, optional body rise, level |
-| `envelope` | `gate` | `control` | `mode`, `attack`, `hold`, `decay`, `sustain`, `release`, three segment curves, `retrigger` |
+| `envelope` | `gate` | `control` | `mode`, `delay`, `attack`, `hold`, `decay`, `sustain`, `release`, three segment curves, `retrigger` |
 | `lfo` | — | `control` | `rate`, `depth`, `phase`, `random_phase`, `swing`, `waveform`, `mode`, `direction`, `polarity`, `retrigger` |
 | `mixer` | mono `a`, optional mono `b` | mono `audio` | `a_level`, `b_level` |
 | `mono_to_stereo` | mono `audio` | stereo `audio` | — |
@@ -465,6 +465,7 @@ Graph Nodes:
 | `shaper` | mono `audio` | mono `audio` | `curve`, `drive`, `bias`, `asymmetry`, table `point` directives |
 | `to_audio` | Control `control` | mono `audio` | — |
 | `to_control` | mono `audio` | bipolar `control` | — |
+| `to_hertz` | mono `audio` | Hertz Control `pitch` | — |
 | `dc_block` | mono `audio` | mono `audio` | `cutoff` |
 | `linear_phase_lowpass` | mono `audio` | mono `audio` | `amount` |
 | `biquad` | mono `audio`, optional `key` | mono `audio` | `mode`, `frequency`, `q`, `gain`, `key_track`, `key_reference` |
@@ -519,11 +520,53 @@ The optional `loop START END crossfade FRAMES` clause repeats a half-open origin
 
 An `envelope` defaults to backward-compatible `mode adsr` and additionally supports `mode ahdsr`, hold, signed curve amounts for attack/decay/release, and `retrigger always|legato`. ADSR rejects an authored `hold`; AHDSR accepts it with a zero default, so `mode` is never an inert label. `always` restarts on a gate edge or a retained mono selected-note transition, while `legato` preserves the current level. Zero-duration boundaries advance deterministically; release begins from the current level. Segment durations may be physical seconds or source-v2 synchronized musical time. Several envelope Nodes require no shared mutable state and are bounded by the ordinary graph Node limit.
 
+Both modes accept an onset `delay` from `0s` to `8s`, with a default of `0s`. For example, `node amp envelope delay 25ms attack 10ms` waits in silence before attacking from zero. `delay` can also use synchronized musical time or bind to a seconds Parameter, such as `delay $onset`. The envelope captures the effective duration at the trigger and rounds it to the nearest sample frame. With `retrigger always`, each restart reapplies the delay. With `retrigger legato`, delay is applied only when starting from idle, and overlapping notes continue the current stage.
+
+If the gate closes before the attack begins, the envelope returns directly to idle and stays silent. For one-shots, make the note at least `delay + attack` long so the envelope can complete its attack.
+
 A graph `lfo` supports sine, triangle, saw, square, sample-and-hold, or a bounded custom piecewise-linear shape; free hertz or synchronized musical period; phase/random phase; bipolar/unipolar output; loop/one-shot; forward/reverse/ping-pong; bounded swing phase relation; and `retrigger note|transport`. Note retrigger state is per graph voice; transport mode derives phase from the absolute Song frame. Sample-hold and random phase use stable semantic identity. All laws are finite and callback-block independent, and custom-point interpolation work is charged per point by admission.
 
 `unison` owns 1–8 deterministic subvoices, equal-power stereo placement, bounded semitone spread/drift, power normalization, optional envelope gain and velocity response, and bounded Control-port pitch movement. `width 0` collapses placement to a mono-compatible center. Oscillator `glide` is a deterministic note-to-note exponential frequency slew in seconds. Unison subvoice work and the preallocated short graph-voice replacement tail are included in runtime admission. For tempo-synchronized global or per-voice movement, bind these scalar settings to Parameters and use authored Modulation routes rather than inventing callback state. The curated readable modules and their frozen abstract CPU/memory costs are documented in [Expressive native Instrument Modules](expressive-instruments.md).
 
 `exciter` and `modal_bank` compose finite contact gestures and profile-driven resonant bodies. Their numerical data may live in separate imported `crump-profile 1` sources or embedded in `crump-module 2` Instrument Modules; Instrument Module export includes required profiles. Profiles share one Project-wide namespace: multiple imported sources declaring the same profile ID with semantically identical parsed bodies deduplicate deterministically (keeping the first in import order), while differing bodies or same-file duplicates fail with `CRV210` naming both locations. Physical controls latch on note onset. Acoustic graphs and graphs with one-shot sample sources have a 30-second release ceiling with a terminal 50 ms fade; gated graph release limits are unchanged. See [Native acoustic models](native-acoustics.md) for the complete profile grammar, physical domains, admission and tail contracts.
+
+### Audio-rate pitch
+
+In source version 2, `to_hertz` interprets each mono `audio` sample as a frequency in Hz and emits it on the Hertz Control port `pitch`. It maps NaN and both infinities to 0 Hz and clamps finite values to `0…0.45 × sample rate` (0…21,600 Hz at 48 kHz). The converter has no settings, state, or latency and costs one work unit per frame. Its output can feed a Hertz `pitch` or `key` input. It participates in same-frame ordering, so a cycle through it still requires a `delay_line`.
+
+`oscillator`, `unison`, `analog_oscillator`, and `wavetable` read pitch and advance phase every frame. The default `glide 0ms` follows each sample immediately. Positive glide smooths the frequency in log space. Oscillator tuning, modulation, and the 1 Hz minimum and 45%-of-sample-rate maximum still apply. Changes to `pitch` preserve phase. The analog and wavetable `sync` ports can deliberately reset it.
+
+This voice graph plays a sine sweep from 2,000 Hz to 100 Hz over 60 ms. The three `math` Nodes compute `(38 × envelope + 2) × 50` within the individual `amount` limits.
+
+```crump
+instrument sweep "Sweep" graph {
+  polyphony 1
+  parameter level "Level" ratio 0 1 0.5 0.5
+  faceplate {
+    control level "Level" "Output level" maps level
+  }
+  graph voice 8 {
+    node sweep envelope attack 0ms decay 60ms sustain 0 release 0ms
+    node sweep-audio to_audio
+    node span math operation scale amount 38
+    node floor math operation offset amount 2
+    node hz-values math operation scale amount 50
+    node hz to_hertz
+    node sine analog_oscillator waveform sine glide 0ms drift 0st level $level
+    node out output
+    bus gate note.gate -> sweep.gate
+    bus convert sweep.control -> sweep-audio.control
+    bus span sweep-audio.audio -> span.a
+    bus floor span.audio -> floor.a
+    bus values floor.audio -> hz-values.a
+    bus hertz hz-values.audio -> hz.audio
+    bus pitch hz.pitch -> sine.pitch
+    bus output sine.audio -> out.audio
+  }
+}
+```
+
+`sample_source` and `multisample` update playback speed every frame, with zone selection latched at note start for `multisample`. `spectral` applies pitch to resynthesis every frame. `granular` captures pitch when each grain spawns, and `modal_bank` captures it at the rising edge of its gate. In pitch mode, `delay_line` reads pitch every frame to set the next output, using its interpolation's minimum delay at 0 Hz. `lowpass` / `filter`, `stereo_filter`, `biquad`, and `biquad_chain` read `key` every frame for enabled key tracking. `stereo_filter` applies its standard 1 ms cutoff smoothing.
 
 ### Feedback loops
 
@@ -599,6 +642,7 @@ pattern groove 1bar {
   lock open at 0beat parameter cutoff value 3200hz
   lock close at 2beat parameter cutoff value 900hz
   note 0beat C4 1/2beat 0.8
+  chord 2beat A3 min7 1beat 0.7 inversion 1
   hit 1beat snare 0.75
   sample breath 2beat mapping phrase duration 1beat start 8400 end 22800 gain -3db pan 0.15 fade 32 64 velocity 0.9 direction reverse loop 9600 21600 crossfade 128
 }
@@ -607,6 +651,47 @@ pattern groove 1bar {
 A note has onset, scientific pitch (`C4`, `F#3`, `Bb2`), positive duration, and velocity in `[0, 1]`. A hit has onset, stock voice, and velocity. A sample occurrence has a durable Pattern-local ID, sampler mapping, positive timeline duration, half-open original-source region, gain, pan, source-edge fades, and velocity. Optional `direction` and `loop ... crossfade ...` suffixes override the mapping for that occurrence; omission inherits it. Its region is non-destructive: the Project asset bytes never change. Source order is presentation only; runtime ordering is normalized deterministically by frame and semantic Event identity.
 
 Checked operations `edit sample-direction`, `edit sample-loop`, and `edit sample-loop-clear` preserve exact source structure and publish through the same Production View path as gain, pan, trim, slip, split, and placement. Reverse changes traversal only. Slip changes a fixed sample offset and moves an occurrence-local loop by the same exact source-frame delta. Splitting through a local loop is rejected rather than silently changing playback.
+
+### Chord Events
+
+Inside a concrete Pattern, use `chord ONSET ROOT QUALITY DURATION VELOCITY [inversion N]`.
+
+```crump
+pattern chords 1bar {
+  chord 0beat C4 maj7 1beat 0.8
+  chord 2beat A3 min7 1beat 0.7 inversion 1
+}
+```
+
+| Quality | Description | Semitones above root |
+| --- | --- | --- |
+| `maj` | Major | 0, 4, 7 |
+| `min` | Minor | 0, 3, 7 |
+| `dim` | Diminished | 0, 3, 6 |
+| `aug` | Augmented | 0, 4, 8 |
+| `sus2` | Suspended second | 0, 2, 7 |
+| `sus4` | Suspended fourth | 0, 5, 7 |
+| `7` | Dominant seventh | 0, 4, 7, 10 |
+| `maj7` | Major seventh | 0, 4, 7, 11 |
+| `min7` | Minor seventh | 0, 3, 7, 10 |
+| `dim7` | Diminished seventh | 0, 3, 6, 9 |
+| `m7b5` | Half-diminished seventh | 0, 3, 6, 10 |
+| `min_maj7` | Minor-major seventh | 0, 3, 7, 11 |
+| `6` | Major sixth | 0, 4, 7, 9 |
+| `min6` | Minor sixth | 0, 3, 7, 9 |
+| `9` | Dominant ninth | 0, 4, 7, 10, 14 |
+| `maj9` | Major ninth | 0, 4, 7, 11, 14 |
+| `min9` | Minor ninth | 0, 3, 7, 10, 14 |
+| `add9` | Major triad with added ninth | 0, 4, 7, 14 |
+| `power` | Root and perfect fifth | 0, 7 |
+
+The numeric qualities are fixed tokens in the quality position. Inversion defaults to zero and must be less than the tone count. Inversion `N` raises the first `N` intervals in the table by exactly one octave. Every resulting pitch must be in C-1 through G9 (MIDI 0–127). The onset must be inside the Pattern's half-open span, the duration must be positive, and the velocity must be in `[0, 1]`. A chord can sustain beyond the Pattern span under the same rules as a Note.
+
+Compilation expands the tones into simultaneous Notes with a shared onset, duration, and velocity. The chord's semantic content and duplicate ordinal, plus each tone's interval index, give the notes distinct identities. Variations can transform them individually, and Variation and Groove probability can omit individual tones. Reordering source lines leaves these identities and the results unchanged.
+
+The Event Grid draws every tone and selects them together as a single Chord Event. Moving, resizing, changing velocity, or deleting acts on the whole chord. The checked `edit event-time`, `edit note-duration`, and `edit event-velocity` commands use the authored Event index and edit the corresponding shared literal. Edit root, quality, and inversion in source. `crump --json inspect` lists the authored Event with `kind: "chord"`, MIDI `root`, `quality`, and `inversion`.
+
+### Pattern Variations
 
 A Pattern Variation retains procedural lineage instead of copying flattened Events:
 
@@ -621,9 +706,40 @@ pattern answer 1bar from groove {
 }
 ```
 
-Every directive is required. Source and derived spans must match, lineage must be acyclic, rotation lies inside the half-open span, transposition is whole-semitone, velocity scales into `[0, 1]`, and probability lies in `[0, 1]`. Reverse and rotation transform onsets; transpose affects notes; velocity affects every Event kind. Probability uses canonical semantic Event identity, so reordering source lines does not change inclusion. Variations may chain. Compilation recursively materializes them once off the realtime callback while the authored model and Event Grid retain the lineage. Inherited Parameter-lock times follow reverse and rotation, but Event probability never removes locks.
+Every directive is required. Source and derived spans must match, lineage must be acyclic, rotation lies inside the half-open span, transposition is whole-semitone, velocity scales into `[0, 1]`, and probability lies in `[0, 1]`. Reverse and rotation transform onsets; transpose affects notes; velocity affects every Event kind. Probability uses canonical semantic Event identity, so reordering source lines does not change inclusion. Variations may chain. Compilation materializes each lineage member once per schedule build, off the realtime callback. The Event Grid previews the result with its lineage and keeps the generated Events read-only. Inherited Parameter-lock times follow reverse and rotation, but Event probability never removes locks.
 
-A Parameter lock is a physical-unit step override for the consuming Track's assigned Instrument Parameter. Its onset lies inside the Pattern span, the key must resolve to a topology-stable `automatable` Parameter, and the value must match that Parameter's unit and domain. Runtime lanes retain durable Track ownership: a lock changes only that Track's voices and shared tail, never another Track that references the same Instrument. A lock takes precedence over Song Automation, then routed Modulation remains additive. It follows source offset, looping, and Variation timing and resets at the Clip end. To keep precedence unambiguous, Clips that share one Instrument may not overlap when either contains locks.
+### Arpeggio Patterns
+
+Use `pattern NAME SPAN arp SOURCE` with a directive block. As with Pattern Variations, every directive is required exactly once so the timing, traversal, and seed are explicit even in nonrandom modes.
+
+```crump
+pattern rolling 1bar arp chords {
+  mode up
+  rate 1/16beat
+  gate 0.5
+  octaves 1
+  seed 7
+}
+```
+
+The rate is a positive musical duration. The grid starts at zero with steps at `0, rate, 2 * rate, …` strictly inside the Pattern span, up to 16,384 steps. At a step, a source Note is held from its onset inclusive to its end exclusive. Chord tones count as Notes. Hits and sample occurrences are ignored. The emitted Note uses the selected Note's velocity and a duration of `gate * rate`. The gate is an exact ratio in `(0, 1]` written as a decimal or fraction, such as `0.5` or `1/2`.
+
+`octaves` counts the source register and the additional copies above it. It accepts 1 through 4, with successive copies raised by 12 semitones. All octave copies of Notes held at a step must fit in the MIDI pitch range. Each held Note contributes its own candidate, including when pitches coincide.
+
+| Mode | Selection order |
+| --- | --- |
+| `up` | Lowest to highest pitch, then wrap |
+| `down` | Highest to lowest pitch, then wrap |
+| `up_down` | Lowest to highest and back, with each endpoint played once per turn |
+| `down_up` | Highest to lowest and back, with each endpoint played once per turn |
+| `as_played` | Source onset order in each octave layer, from the source register upward |
+| `random` | A seeded choice at every sounding grid step, with repeats allowed |
+
+Pitch-order ties use earlier source onset, then stable Event identity. In `as_played`, simultaneous onsets use lower pitch first, then stable Event identity. Changing a held set updates the ordered candidates at the current traversal position. An empty grid step emits nothing and resets traversal, so the next sounding step begins at the start of the order. Random uses the Project seed, arpeggio seed, Pattern ID, and absolute grid step to select from a canonically ordered held set. The same Pattern materializes the same choices wherever it is placed or looped.
+
+An Arpeggio Pattern must match its source span and can use any concrete, Variation, or Arpeggio Pattern as its source. Variations may also use Arpeggio Patterns. Cycles are invalid across both forms of lineage. Parameter Locks are inherited at their source times, including on steps that emit no Note. As with Variations, materialization is off the realtime callback and the Event Grid shows the derived result read-only. Edit the block in source. `crump --json inspect` reports the `arpeggio` configuration and its source Pattern under the authored Pattern.
+
+A Parameter lock is a physical-unit step override for the consuming Track's assigned Instrument Parameter. Its onset lies inside the Pattern span, the key must resolve to a topology-stable `automatable` Parameter, and the value must match that Parameter's unit and domain. Runtime lanes retain durable Track ownership: a lock changes only that Track's voices and shared tail, never another Track that references the same Instrument. A lock takes precedence over Song Automation, then routed Modulation remains additive. It follows source offset, looping, and Variation timing, passes through Arpeggio Patterns at its inherited onset, and resets at the Clip end. To keep precedence unambiguous, Clips that share one Instrument may not overlap when either contains locks.
 
 Tracks assign one Instrument and begin with backward-compatible level/balance values. Their bodies may add an explicit panner, ordered processors, Sends, Mute, main output, and Clips:
 
@@ -683,7 +799,35 @@ locator chorus "Chorus" at 9bar
 
 A Locator is a Song-wide durable ID, human-facing label, and exact time in `0…end`. Locators name navigation and audition boundaries and can be supplied to checked CLI time operands; moving one does not implicitly move Clips or Automation.
 
-Native processor kinds are `utility`, `eq`, `compressor`, `gate`, `delay`, `reverb`, `convolution`, `saturation`, `modulation_delay`, `crusher`, `stutter`, `limiter`, and the testing/compensation `latency` kind. A processor may declare `bypass true|false`, `setting KEY VALUE`, and deterministic `latency FRAMES`; `compressor` and `gate` may each declare at most one `sidechain input NAME`. Omitted bypass is exactly `false`. Durable bypass is a source-backed, automatable step Parameter at `processor/ID/bypass`; a checked edit inserts the directive when absent. It affects playback and rendering identically, switches at the exact authored step frame, preserves complete output latency through an aligned dry path, and continues running wet state silently so tails and detector state survive re-enable. Monitoring-only transient bypass uses the same stable ID and a fixed 64-frame click guard, but is not source or render state. The compressor is linked stereo and feed-forward: `peak` detects the larger absolute channel, `rms` detects the instantaneous stereo RMS, and a deterministic one-pole amplitude envelope applies the authored attack/release before the threshold/ratio/soft-knee curve. An external sidechain replaces program Audio only as the detector source; makeup applies to the compressed wet path before the exact parallel `mix`. Every declared sidechain input requires exactly one route, and every sidechain route targets exactly one declared `processor/ID/INPUT`; disconnected declarations and undeclared destinations are rejected by both validation and compilation.
+Native processor kinds are `utility`, `eq`, `compressor`, `gate`, `transient_shaper`, `delay`, `reverb`, `convolution`, `saturation`, `modulation_delay`, `crusher`, `stutter`, `limiter`, and the testing/compensation `latency` kind. A processor may declare `bypass true|false`, `setting KEY VALUE`, and deterministic `latency FRAMES`; `compressor` and `gate` may each declare at most one `sidechain input NAME`. Omitted bypass is exactly `false`. Durable bypass is a source-backed, automatable step Parameter at `processor/ID/bypass`; a checked edit inserts the directive when absent. It affects playback and rendering identically, switches at the exact authored step frame, preserves complete output latency through an aligned dry path, and continues running wet state silently so tails and detector state survive re-enable. Monitoring-only transient bypass uses the same stable ID and a fixed 64-frame click guard, but is not source or render state. The compressor is linked stereo and feed-forward: `peak` detects the larger absolute channel, `rms` detects the instantaneous stereo RMS, and a deterministic one-pole amplitude envelope applies the authored attack/release before the threshold/ratio/soft-knee curve. An external sidechain replaces program Audio only as the detector source; makeup applies to the compressed wet path before the exact parallel `mix`. Every declared sidechain input requires exactly one route, and every sidechain route targets exactly one declared `processor/ID/INPUT`; disconnected declarations and undeclared destinations are rejected by both validation and compilation.
+
+### Transient Shaper
+
+`transient_shaper` (alias `transient`) is a native insert for Track, Group, Return, Master, and Instrument post-processing chains.
+
+```crump
+processor drum_punch transient_shaper {
+  setting attack 8db
+  setting sustain -6db
+  setting fast 1ms
+  setting slow 50ms
+  setting mix 75%
+  setting output -2db
+}
+```
+
+| Setting | Domain | Default | Meaning |
+| --- | --- | --- | --- |
+| `attack` | −24 to +24 dB | 0 dB | Gain amount when the fast envelope leads |
+| `sustain` | −24 to +24 dB | 0 dB | Gain amount when the slow envelope leads |
+| `fast` | 0.1–10 ms | 1 ms | Fast one-pole follower time constant |
+| `slow` | 20–200 ms | 50 ms | Slow one-pole follower time constant |
+| `mix` | 0–1 | 1 | Linear dry/wet blend |
+| `output` | −24 to +24 dB | 0 dB | Post-mix output gain |
+
+Both followers track the larger absolute channel value each frame. Their signed difference divided by the larger envelope weights the corresponding gain amount in dB, so the response follows the shape of the signal independently of its input level. One gain applies to both channels. The final linear gain, including mix and output trim, uses 1 ms smoothing. With attack, sustain, and output at their 0 dB defaults, the processor passes samples through bit for bit. Automation back to these values returns to unity through the same smoothing.
+
+The processor has zero intrinsic latency and uses current and past samples. Its detectors and gain keep running during bypass. Silent input produces silent output, so inspection reports no processor tail. Explicit numeric settings are continuous Automation and Modulation targets.
 
 ### Convolution reverb
 
@@ -810,4 +954,4 @@ Arbitrary text editors and Agents may edit source directly. Such bytes remain a 
 
 ## Limits
 
-The validator enforces finite numbers, domains, unique IDs, references, portable asset identities and exact hashes, exact mono wavetable shape and its 32…8,192-sample power-of-two frame / 1…256-frame / 2,097,152-sample interpretation ceilings, at most 256 sample slices or multisample zones with exact asset-frame bounds, at most 64 preallocated grains per granular source, at most two spectral sources per voice with 1–128 peaks each and ordered frequency domains, graph compatibility/reachability, acyclic legal channel routing, Send/sidechain destinations, panner modes, processor schemas and latency, supported sample rate, maximum render tail, maximum Nodes, at most 1,024 media assets within the declared byte ceilings, at most 512 graph voices across actual runtime Track instances, at most 128 Automation lanes, at most 1,024 points per lane, at most 8,192 Automation points per Project, at most 8,192 materialized Parameter-lock points, and at most 1,024 dense callback-time Parameter targets. It also rejects duplicate targets, non-automatable or allocation-changing targets, non-step boolean Automation, ambiguous same-frame points, conflicting lock-bearing Clips, out-of-domain physical values, and Projects exceeding structural or single-runtime memory limits before allocation (CRV092). A Project that exceeds only Live admission remains valid for publication and offline rendering and produces warning CRV093. These are safety and product-scope limits, not invitations to generate at the ceiling. Use `crump check` for the narrower Reference Musical Sketch structural checks.
+The validator enforces finite numbers, domains, unique IDs, references, portable asset identities and exact hashes, exact mono wavetable shape and its 32…8,192-sample power-of-two frame / 1…256-frame / 2,097,152-sample interpretation ceilings, at most 256 sample slices or multisample zones with exact asset-frame bounds, at most 64 preallocated grains per granular source, at most two spectral sources per voice with 1–128 peaks each and ordered frequency domains, graph compatibility/reachability, acyclic legal channel routing, Send/sidechain destinations, panner modes, processor schemas and latency, supported sample rate, maximum render tail, maximum Nodes, at most 1,024 media assets within the declared byte ceilings, at most 512 graph voices across actual runtime Track instances, at most 128 Automation lanes, at most 1,024 points per lane, at most 8,192 Automation points per Project, at most 8,192 materialized Parameter-lock points, at most 131,072 Pattern Events materialized from Chords, Variations, and Arpeggios across every Pattern (including unused Patterns and intermediate lineage members; CRV091), and at most 1,024 dense callback-time Parameter targets. It also rejects duplicate targets, non-automatable or allocation-changing targets, non-step boolean Automation, ambiguous same-frame points, conflicting lock-bearing Clips, out-of-domain physical values, and Projects exceeding structural or single-runtime memory limits before allocation (CRV092). A Project that exceeds only Live admission remains valid for publication and offline rendering and produces warning CRV093. These are safety and product-scope limits, not invitations to generate at the ceiling. Use `crump check` for the narrower Reference Musical Sketch structural checks.

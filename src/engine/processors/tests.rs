@@ -1400,6 +1400,113 @@ fn compressor_reduction_telemetry_excludes_makeup_gain() {
 }
 
 #[test]
+fn transient_shaper_neutral_settings_are_bit_exact() {
+    let mut runtime = transient_shaper(0.0, 0.0, 0.37, 0.0).runtime();
+    assert_eq!(runtime.program.output_latency_frames(), 0);
+    for input in transient_shaper_hit().into_iter().chain([
+        [f32::MAX, -f32::MAX],
+        [f32::from_bits(1), -f32::from_bits(1)],
+        [0.0, -0.0],
+    ]) {
+        let output = runtime.process(input, None, &[]);
+        assert_eq!(output.map(f32::to_bits), input.map(f32::to_bits));
+    }
+}
+
+#[test]
+fn transient_shaper_boosts_attack_and_shortens_sustain() {
+    let input = transient_shaper_hit();
+    let render = |attack, sustain, level| {
+        let mut runtime = transient_shaper(attack, sustain, 1.0, 0.0).runtime();
+        input
+            .iter()
+            .map(|sample| {
+                let output = runtime.process(sample.map(|value| value * level), None, &[]);
+                assert_eq!(output[1], -0.5 * output[0]);
+                output[0].abs()
+            })
+            .collect::<Vec<_>>()
+    };
+    let dry = render(0.0, 0.0, 1.0);
+    let punch = render(12.0, 0.0, 1.0);
+    let shortened = render(0.0, -12.0, 1.0);
+    let peak = |samples: &[f32]| samples.iter().copied().fold(0.0_f32, f32::max);
+    let attack_to_tail = |samples: &[f32]| peak(&samples[..480]) / peak(&samples[4_800..9_600]);
+    assert!(peak(&punch[..480]) > 2.0 * peak(&dry[..480]));
+    assert!(attack_to_tail(&punch) > 2.0 * attack_to_tail(&dry));
+
+    let last_audible_frame =
+        |samples: &[f32]| samples.iter().rposition(|&sample| sample >= 0.025).unwrap();
+    assert_eq!(peak(&shortened[..480]), peak(&dry[..480]));
+    assert!(last_audible_frame(&shortened) + 1_000 < last_audible_frame(&dry));
+
+    let quiet_punch = render(12.0, 0.0, 1.0 / 1_024.0);
+    assert!(
+        punch
+            .iter()
+            .zip(quiet_punch)
+            .all(|(&loud, quiet)| loud == quiet * 1_024.0)
+    );
+}
+
+#[test]
+fn transient_shaper_extreme_samples_and_bypass_are_allocation_free() {
+    let mut wet = transient_shaper(24.0, 24.0, 1.0, 24.0).runtime();
+    let mut monitored = wet.clone();
+    let allocations = allocation_counter::measure(|| {
+        monitored.set_transient_bypass(Some(true));
+        for frame in 0..256 {
+            let input = if frame < 8 {
+                [f32::MAX, -f32::MAX]
+            } else {
+                [f32::MAX * 0.1, -f32::from_bits(1)]
+            };
+            let processed = wet.process(input, None, &[]);
+            let output = monitored.process_with_audition(input, None, &[], true);
+            assert!(processed.into_iter().chain(output).all(f32::is_finite));
+            if (63..128).contains(&frame) {
+                assert_eq!(output, input);
+                assert_ne!(output, processed);
+            }
+            if frame == 127 {
+                monitored.set_transient_bypass(None);
+            }
+            if frame >= 191 {
+                assert_eq!(output, processed);
+            }
+        }
+        assert_eq!(wet.process([0.0; 2], None, &[]), [0.0; 2]);
+    });
+    assert_eq!(allocations.count_total, 0, "{allocations:?}");
+    assert_eq!(allocations.count_current, 0, "{allocations:?}");
+}
+
+fn transient_shaper(attack: f64, sustain: f64, mix: f64, output: f64) -> ProcessorProgram {
+    test_program(
+        ProcessorKind::TransientShaper,
+        ProcessorConfig::TransientShaper {
+            attack: Scalar::Constant(attack),
+            sustain: Scalar::Constant(sustain),
+            fast: Scalar::Constant(0.001),
+            slow: Scalar::Constant(0.05),
+            mix: Scalar::Constant(mix),
+            output: Scalar::Constant(output),
+        },
+    )
+}
+
+fn transient_shaper_hit() -> Vec<[f32; 2]> {
+    (0..24_000)
+        .map(|frame| {
+            let seconds = f64::from(frame) / 48_000.0;
+            let sample =
+                (0.5 * (-seconds / 0.06).exp() * (2.0 * PI * 100.0 * seconds).sin()) as f32;
+            [sample, -0.5 * sample]
+        })
+        .collect()
+}
+
+#[test]
 fn saturation_filtered_oversampling_suppresses_aliasing_and_preserves_thd() {
     let input = (0..96_000)
         .map(|frame| (2.0 * PI * 10_000.0 * frame as f64 / 48_000.0).sin() as f32 * 0.8)

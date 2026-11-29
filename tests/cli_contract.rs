@@ -2770,7 +2770,7 @@ fn render_wrap_tail_policy_and_cli_override_match_manifest_contract() {
         plan_append["data"]["render_range"]["end_frame_exclusive"]
     );
 
-    // Actual wrap render produces schema_version 3 manifest with active_rms_dbfs on master & stem.
+    // Master and stem expose the same finalized-analysis schema inside the render manifest.
     let rendered = response(&invoke(
         &root,
         &[
@@ -2788,15 +2788,26 @@ fn render_wrap_tail_policy_and_cli_override_match_manifest_contract() {
     assert_eq!(manifest["frame_count"], manifest["arrangement_frames"]);
     assert!(manifest["pre_wrap_peak"].is_number());
     assert!(manifest["wrap_peak_exceeded"].is_boolean());
-    assert_eq!(manifest["analysis"]["schema_version"], 3);
-    assert!(manifest["analysis"]["rms_dbfs"].is_number());
-    assert!(manifest["analysis"]["active_rms_dbfs"].is_number());
-    assert_eq!(manifest["analysis"]["active_rms_gate_dbfs"], -60.0);
     assert_eq!(
         manifest["stems"][0]["frame_count"],
         manifest["arrangement_frames"]
     );
-    assert!(manifest["stems"][0]["analysis"]["active_rms_dbfs"].is_number());
+    for analysis in [&manifest["analysis"], &manifest["stems"][0]["analysis"]] {
+        assert_eq!(analysis["schema_version"], 4);
+        assert!(analysis["rms_dbfs"].is_number());
+        assert!(analysis["active_rms_dbfs"].is_number());
+        assert_eq!(analysis["active_rms_gate_dbfs"], -60.0);
+        let sound = &analysis["sound"];
+        assert_eq!(sound["mono_fold_method"], "crump-stereo-average-v1");
+        assert!(sound["series_hop_seconds"].as_f64().unwrap() >= 0.01);
+        assert!(sound["envelope"]["onset_seconds"].is_number());
+        assert!(sound["spectrum"]["centroid_mean_hz"].is_number());
+        assert!(sound["pitch"]["voiced_fraction"].is_number());
+        let centroid = sound["spectrum"]["centroid_series_hz"].as_array().unwrap();
+        let pitch = sound["pitch"]["f0_series_hz"].as_array().unwrap();
+        assert_eq!(centroid.len(), pitch.len());
+        assert!((1..=256).contains(&pitch.len()));
+    }
 }
 
 #[test]
@@ -2925,4 +2936,104 @@ fn mix_level_to_writes_history_reports_peak_and_is_idempotent_within_tolerance()
     // History contains: initial publish + lead level-to + master level-to = 3 entries.
     let history = response(&invoke(&root, &["history", "list"]));
     assert_eq!(history["data"]["entries"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn chord_and_arpeggio_inspect_edit_and_render_preserve_authored_structure() {
+    let root = fixture_project();
+    let path = root.path().join("project.crump");
+    let source = fs::read_to_string(&path)
+        .unwrap()
+        .replace("note 0beat C4 1beat 0.8", "chord 0beat C4 maj7 1beat 0.8 inversion 1 # voicing")
+        .replace(
+            "    pattern beat 1bar {",
+            "    pattern rolling 1bar arp melody {\n      mode up_down\n      rate 1/4beat\n      gate 0.5\n      octaves 2\n      seed 7\n    }\n    pattern beat 1bar {",
+        )
+        .replace("clip melody pattern melody", "clip melody pattern rolling");
+    fs::write(&path, &source).unwrap();
+    publish(&root);
+
+    let inspect = invoke(&root, &["inspect"]);
+    assert!(inspect.status.success(), "{inspect:?}");
+    let data = response(&inspect);
+    let patterns = data["data"]["project"]["song"]["patterns"]
+        .as_array()
+        .unwrap();
+    let chord = &patterns[0]["events"][0];
+    assert_eq!(chord["kind"], "chord");
+    assert_eq!(chord["quality"], "maj7");
+    assert_eq!(chord["root"], 60);
+    assert_eq!(chord["inversion"], 1);
+    assert_eq!(patterns[1]["id"], "rolling");
+    assert_eq!(patterns[1]["events"], serde_json::json!([]));
+    assert_eq!(patterns[1]["arpeggio"]["source"], "melody");
+    assert_eq!(patterns[1]["arpeggio"]["mode"], "up_down");
+    assert_eq!(
+        patterns[1]["arpeggio"]["gate"],
+        serde_json::json!({"numerator": 1, "denominator": 2})
+    );
+
+    for arguments in [
+        ["edit", "note-pitch", "melody", "0", "G4"],
+        ["edit", "event-velocity", "rolling", "0", "0.5"],
+    ] {
+        let rejected = invoke(&root, &arguments);
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
+    for arguments in [
+        ["edit", "event-time", "melody", "0", "1/4beat"],
+        ["edit", "event-velocity", "melody", "0", "0.7"],
+        ["edit", "note-duration", "melody", "0", "3/4beat"],
+    ] {
+        let updated = invoke(&root, &arguments);
+        assert!(updated.status.success(), "{updated:?}");
+    }
+    let edited = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        edited,
+        source.replace(
+            "chord 0beat C4 maj7 1beat 0.8",
+            "chord 1/4qn C4 maj7 3/4qn 0.7"
+        )
+    );
+
+    let render = [
+        "render",
+        "--output",
+        "render",
+        "--stem",
+        "track/lead:post_fader",
+    ];
+    let first = invoke(&root, &render);
+    assert!(first.status.success(), "{first:?}");
+    let wav = fs::read(root.path().join("render/master.wav")).unwrap();
+    let manifest = response(&first);
+    let hash = &manifest["data"]["render"]["manifest"]["wav_sha256"];
+    let actual_hash: String = Sha256::digest(&wav)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(hash, &actual_hash);
+    let stem = root.path().join("render/stem-track-lead-post_fader.wav");
+    let mut reader = hound::WavReader::open(stem).unwrap();
+    assert!(
+        reader
+            .samples::<f32>()
+            .any(|sample| sample.unwrap().abs() > 0.01)
+    );
+
+    let source_reordered = edited.replace(
+        "chord 1/4qn C4 maj7 3/4qn 0.7 inversion 1 # voicing\n      note 1beat E4 1beat 0.75",
+        "note 1beat E4 1beat 0.75\n      chord 1/4qn C4 maj7 3/4qn 0.7 inversion 1 # voicing",
+    );
+    assert_ne!(edited, source_reordered);
+    fs::write(&path, source_reordered).unwrap();
+    publish(&root);
+    let second = invoke(&root, &render);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(
+        &response(&second)["data"]["render"]["manifest"]["wav_sha256"],
+        hash
+    );
 }

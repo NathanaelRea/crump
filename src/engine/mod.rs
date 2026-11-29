@@ -67,7 +67,10 @@ use self::{
     spectral::CompiledSpectralLibrary,
 };
 
-pub use analysis::FinalizedAudioAnalysis;
+pub use analysis::{
+    EnvelopeAnalysis, FinalizedAudioAnalysis, FinalizedSoundAnalysis, PitchAnalysis,
+    SpectrumAnalysis,
+};
 pub use freeze::{FreezeJob, FreezeStandIn};
 pub(crate) use generated_audio::GeneratedAudioArtifact;
 pub use mix_graph::AdmissionProfile;
@@ -3032,6 +3035,14 @@ pub enum EngineError {
     /// Validated model could not compile to bounded runtime state.
     #[error("audio compilation failed: {0}")]
     Compile(String),
+    /// An octave extension in an Arpeggio Pattern exceeded the MIDI pitch range.
+    #[error("Arpeggio Pattern `{pattern}` extends a held note to pitch {pitch}, outside C-1..G9")]
+    ArpeggioPitch {
+        /// Authored Arpeggio Pattern ID.
+        pattern: String,
+        /// First invalid extended pitch.
+        pitch: u16,
+    },
     /// Exact musical-time arithmetic failed.
     #[error(transparent)]
     Time(#[from] crate::time::TimeError),

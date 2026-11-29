@@ -240,6 +240,77 @@ fn ahdsr_accepts_bounded_tempo_synchronized_segments_and_rejects_malformed_time(
 }
 
 #[test]
+fn envelope_delay_renders_equivalently_as_seconds_musical_time_or_parameter() {
+    let source = include_str!("fixtures/virtual_analog_foundation.crump");
+    let delay_source = |duration: &str| {
+        source.replace(
+            "envelope mode ahdsr",
+            &format!("envelope mode ahdsr delay {duration}"),
+        )
+    };
+    let render_source = |source: &str| {
+        let compiled = CompiledProject::compile(&project_from(source)).expect("compile envelope");
+        render(&compiled, 2_048, 127)
+    };
+
+    let original = render_source(source);
+    let zero = render_source(&delay_source("0s"));
+    assert!(
+        original
+            .iter()
+            .flatten()
+            .zip(zero.iter().flatten())
+            .all(|(original, zero)| original.to_bits() == zero.to_bits())
+    );
+
+    let delayed = render_source(&delay_source("25ms"));
+    assert!(delayed[..1_200].iter().all(|frame| *frame == [0.0; 2]));
+    assert!(delayed[1_200..].iter().any(|frame| *frame != [0.0; 2]));
+    assert_eq!(delayed, render_source(&delay_source("1/20beat")));
+
+    let parameter = delay_source("$onset").replace(
+        "polyphony 4",
+        "polyphony 4\n      parameter onset \"Onset\" seconds 0s 8s 25ms 25ms automatable",
+    );
+    assert_eq!(delayed, render_source(&parameter));
+}
+
+#[test]
+fn envelope_delay_validates_the_full_duration_range() {
+    let source = include_str!("fixtures/minimal.crump");
+    let delay_source = |duration: &str| {
+        source.replace(
+            "envelope attack",
+            &format!("envelope delay {duration} attack"),
+        )
+    };
+    for duration in ["0s", "8s"] {
+        let project = project_from(&delay_source(duration));
+        CompiledProject::compile(&project).expect("compile ADSR with bounded delay");
+    }
+    for (source, code) in [
+        (delay_source("-1ms"), "CRV055"),
+        (delay_source("8001ms"), "CRV055"),
+        (
+            delay_source("$onset").replace(
+                "polyphony 4",
+                "polyphony 4\n      parameter onset \"Onset\" seconds 0s 9s 25ms 25ms automatable",
+            ),
+            "CRV057",
+        ),
+    ] {
+        let parsed = parse_project(Path::new("invalid-envelope-delay.crump"), &source);
+        assert!(!parsed.diagnostics.has_errors(), "{:?}", parsed.diagnostics);
+        let project = parsed.project.expect("Project");
+        let diagnostics = validate_project(&project);
+        assert!(diagnostics.as_slice().iter().any(|diagnostic| {
+            diagnostic.code == code && diagnostic.message.contains("`delay`")
+        }));
+        assert!(CompiledProject::compile(&project).is_err());
+    }
+}
+
+#[test]
 fn custom_lfo_is_bounded_tempo_synchronized_and_fail_closed() {
     let source = include_str!("fixtures/virtual_analog_foundation.crump");
     let project = project_from(source);

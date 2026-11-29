@@ -1134,6 +1134,8 @@ pub enum ProcessorKind {
     Compressor,
     /// Sidechain-capable gate/downward expander.
     Gate,
+    /// Level-independent linked-stereo transient and sustain gain.
+    TransientShaper,
     /// Fractional stereo delay.
     Delay,
     /// Zero-latency stereo impulse-response convolution.
@@ -1163,6 +1165,7 @@ impl FromStr for ProcessorKind {
             "eq" | "equalizer" => Ok(Self::Eq),
             "compressor" | "comp" => Ok(Self::Compressor),
             "gate" | "expander" => Ok(Self::Gate),
+            "transient_shaper" | "transient" => Ok(Self::TransientShaper),
             "delay" => Ok(Self::Delay),
             "reverb" => Ok(Self::Reverb),
             "convolution" => Ok(Self::Convolution),
@@ -2728,6 +2731,8 @@ pub enum NodeKind {
     BiquadChain,
     /// Fixed frequency, the note-independent counterpart of `note.pitch`.
     Constant,
+    /// Explicit mono Audio-to-Hertz conversion.
+    ToHertz,
 }
 
 impl NodeKind {
@@ -2786,6 +2791,7 @@ impl FromStr for NodeKind {
             "shaper" => Ok(Self::Shaper),
             "to_audio" => Ok(Self::ToAudio),
             "to_control" => Ok(Self::ToControl),
+            "to_hertz" => Ok(Self::ToHertz),
             "dc_block" => Ok(Self::DcBlock),
             "linear_phase_lowpass" => Ok(Self::LinearPhaseLowpass),
             "biquad" => Ok(Self::Biquad),
@@ -2930,6 +2936,86 @@ pub struct PatternVariation {
     pub sites: PatternVariationSites,
 }
 
+/// Order in which an Arpeggio Pattern traverses the current held notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArpeggioMode {
+    /// Low to high.
+    Up,
+    /// High to low.
+    Down,
+    /// Low to high, then back without repeating the endpoints.
+    UpDown,
+    /// High to low, then back without repeating the endpoints.
+    DownUp,
+    /// Earlier onsets first, with deterministic ordering for simultaneous notes.
+    AsPlayed,
+    /// Independently choose from the held notes at each step.
+    Random,
+}
+
+impl ArpeggioMode {
+    /// Parses a fixed arpeggio traversal mode.
+    pub(crate) fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            "up_down" => Some(Self::UpDown),
+            "down_up" => Some(Self::DownUp),
+            "as_played" => Some(Self::AsPlayed),
+            "random" => Some(Self::Random),
+            _ => None,
+        }
+    }
+}
+
+/// Source ranges for Arpeggio Pattern diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArpeggioSites {
+    /// Referenced Pattern.
+    pub source: ValueSite,
+    /// Step interval.
+    pub rate: ValueSite,
+    /// Length as a fraction of each step.
+    pub gate: ValueSite,
+    /// Number of octave layers.
+    pub octaves: ValueSite,
+}
+
+/// Procedural Pattern that sequences notes held in a source Pattern.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArpeggioPattern {
+    /// Referenced Pattern lineage.
+    pub source: String,
+    /// Order for traversing held notes.
+    pub mode: ArpeggioMode,
+    /// Exact step interval.
+    pub rate: MusicalTime,
+    /// Exact dimensionless gate ratio.
+    pub gate: MusicalTime,
+    /// Number of octave layers including the source register.
+    pub octaves: u64,
+    /// Authored deterministic seed.
+    pub seed: u64,
+    /// Source diagnostic ranges.
+    pub sites: ArpeggioSites,
+}
+
+impl ArpeggioPattern {
+    pub(crate) const MAX_STEPS: u64 = 16_384;
+
+    pub(crate) fn step_count(&self, span: MusicalTime) -> Option<u64> {
+        if !span.is_positive() || !self.rate.is_positive() {
+            return None;
+        }
+        let top = i128::from(span.numerator()) * i128::from(self.rate.denominator());
+        let bottom = i128::from(span.denominator()) * i128::from(self.rate.numerator());
+        u64::try_from((top + bottom - 1) / bottom)
+            .ok()
+            .filter(|count| *count <= Self::MAX_STEPS)
+    }
+}
+
 /// Reusable finite musical material.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pattern {
@@ -2947,8 +3033,198 @@ pub struct Pattern {
     /// Optional procedural lineage instead of flattened Events.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variation: Option<PatternVariation>,
+    /// Optional arpeggio lineage instead of flattened Events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arpeggio: Option<ArpeggioPattern>,
     /// Declaration location.
     pub location: SourceLocation,
+}
+
+impl Pattern {
+    /// Returns the source Pattern ID for either kind of derived Pattern.
+    #[must_use]
+    pub fn source_pattern(&self) -> Option<&str> {
+        self.variation
+            .as_ref()
+            .map(|variation| variation.source.as_str())
+            .or_else(|| {
+                self.arpeggio
+                    .as_ref()
+                    .map(|arpeggio| arpeggio.source.as_str())
+            })
+    }
+}
+
+/// One of the fixed, source-spelled chord interval sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChordQuality {
+    /// Major triad.
+    #[serde(rename = "maj")]
+    Major,
+    /// Minor triad.
+    #[serde(rename = "min")]
+    Minor,
+    /// Diminished triad.
+    #[serde(rename = "dim")]
+    Diminished,
+    /// Augmented triad.
+    #[serde(rename = "aug")]
+    Augmented,
+    /// Suspended second.
+    #[serde(rename = "sus2")]
+    Sus2,
+    /// Suspended fourth.
+    #[serde(rename = "sus4")]
+    Sus4,
+    /// Dominant seventh.
+    #[serde(rename = "7")]
+    Dominant7,
+    /// Major seventh.
+    #[serde(rename = "maj7")]
+    Major7,
+    /// Minor seventh.
+    #[serde(rename = "min7")]
+    Minor7,
+    /// Diminished seventh.
+    #[serde(rename = "dim7")]
+    Diminished7,
+    /// Half-diminished seventh.
+    #[serde(rename = "m7b5")]
+    HalfDiminished7,
+    /// Minor-major seventh.
+    #[serde(rename = "min_maj7")]
+    MinorMajor7,
+    /// Major sixth.
+    #[serde(rename = "6")]
+    Major6,
+    /// Minor sixth.
+    #[serde(rename = "min6")]
+    Minor6,
+    /// Dominant ninth.
+    #[serde(rename = "9")]
+    Dominant9,
+    /// Major ninth.
+    #[serde(rename = "maj9")]
+    Major9,
+    /// Minor ninth.
+    #[serde(rename = "min9")]
+    Minor9,
+    /// Major triad with added ninth.
+    #[serde(rename = "add9")]
+    Add9,
+    /// Root and perfect fifth.
+    #[serde(rename = "power")]
+    Power,
+}
+
+impl ChordQuality {
+    /// Parses a fixed chord quality token.
+    pub(crate) fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "maj" => Some(Self::Major),
+            "min" => Some(Self::Minor),
+            "dim" => Some(Self::Diminished),
+            "aug" => Some(Self::Augmented),
+            "sus2" => Some(Self::Sus2),
+            "sus4" => Some(Self::Sus4),
+            "7" => Some(Self::Dominant7),
+            "maj7" => Some(Self::Major7),
+            "min7" => Some(Self::Minor7),
+            "dim7" => Some(Self::Diminished7),
+            "m7b5" => Some(Self::HalfDiminished7),
+            "min_maj7" => Some(Self::MinorMajor7),
+            "6" => Some(Self::Major6),
+            "min6" => Some(Self::Minor6),
+            "9" => Some(Self::Dominant9),
+            "maj9" => Some(Self::Major9),
+            "min9" => Some(Self::Minor9),
+            "add9" => Some(Self::Add9),
+            "power" => Some(Self::Power),
+            _ => None,
+        }
+    }
+
+    /// Returns the interval set in semitones above the root.
+    #[must_use]
+    pub const fn intervals(self) -> &'static [u8] {
+        match self {
+            Self::Major => &[0, 4, 7],
+            Self::Minor => &[0, 3, 7],
+            Self::Diminished => &[0, 3, 6],
+            Self::Augmented => &[0, 4, 8],
+            Self::Sus2 => &[0, 2, 7],
+            Self::Sus4 => &[0, 5, 7],
+            Self::Dominant7 => &[0, 4, 7, 10],
+            Self::Major7 => &[0, 4, 7, 11],
+            Self::Minor7 => &[0, 3, 7, 10],
+            Self::Diminished7 => &[0, 3, 6, 9],
+            Self::HalfDiminished7 => &[0, 3, 6, 10],
+            Self::MinorMajor7 => &[0, 3, 7, 11],
+            Self::Major6 => &[0, 4, 7, 9],
+            Self::Minor6 => &[0, 3, 7, 9],
+            Self::Dominant9 => &[0, 4, 7, 10, 14],
+            Self::Major9 => &[0, 4, 7, 11, 14],
+            Self::Minor9 => &[0, 3, 7, 10, 14],
+            Self::Add9 => &[0, 4, 7, 14],
+            Self::Power => &[0, 7],
+        }
+    }
+
+    /// Returns the authored quality spelling.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Major => "maj",
+            Self::Minor => "min",
+            Self::Diminished => "dim",
+            Self::Augmented => "aug",
+            Self::Sus2 => "sus2",
+            Self::Sus4 => "sus4",
+            Self::Dominant7 => "7",
+            Self::Major7 => "maj7",
+            Self::Minor7 => "min7",
+            Self::Diminished7 => "dim7",
+            Self::HalfDiminished7 => "m7b5",
+            Self::MinorMajor7 => "min_maj7",
+            Self::Major6 => "6",
+            Self::Minor6 => "min6",
+            Self::Dominant9 => "9",
+            Self::Major9 => "maj9",
+            Self::Minor9 => "min9",
+            Self::Add9 => "add9",
+            Self::Power => "power",
+        }
+    }
+
+    /// Returns pitches in interval order. An inversion raises the first tones by one octave.
+    pub(crate) fn voiced_pitches(self, root: u8, inversion: u64) -> impl Iterator<Item = u16> {
+        self.intervals()
+            .iter()
+            .enumerate()
+            .map(move |(index, interval)| {
+                u16::from(root) + u16::from(*interval) + 12 * u16::from((index as u64) < inversion)
+            })
+    }
+}
+
+/// Source ranges for a Chord Event, which is edited as one authored occurrence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChordEventSites {
+    /// Whole-line source range.
+    pub site: ValueSite,
+    /// Authored onset.
+    pub at: ValueSite,
+    /// Root pitch.
+    pub root: ValueSite,
+    /// Chord quality.
+    pub quality: ValueSite,
+    /// Duration shared by every tone.
+    pub duration: ValueSite,
+    /// Velocity shared by every tone.
+    pub velocity: ValueSite,
+    /// Optional inversion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inversion: Option<ValueSite>,
 }
 
 /// Checked source ranges for one durable sample occurrence.
@@ -3010,6 +3286,23 @@ pub enum PatternEvent {
         /// Velocity literal range for checked Event Grid edits.
         velocity_site: ValueSite,
     },
+    /// A voiced chord authored as one occurrence.
+    Chord {
+        /// Relative onset.
+        at: MusicalTime,
+        /// MIDI-compatible root pitch.
+        root: u8,
+        /// Interval set.
+        quality: ChordQuality,
+        /// Positive duration shared by all tones.
+        duration: MusicalTime,
+        /// Normalized velocity shared by all tones.
+        velocity: f64,
+        /// Number of lowest chord intervals raised by one octave.
+        inversion: u64,
+        /// Source ranges used for validation and checked whole-chord edits.
+        sites: Box<ChordEventSites>,
+    },
     /// A synthesized percussion trigger.
     Hit {
         /// Relative onset.
@@ -3068,8 +3361,32 @@ impl PatternEvent {
     #[must_use]
     pub const fn at(&self) -> MusicalTime {
         match self {
-            Self::Note { at, .. } | Self::Hit { at, .. } | Self::Sample { at, .. } => *at,
+            Self::Note { at, .. }
+            | Self::Chord { at, .. }
+            | Self::Hit { at, .. }
+            | Self::Sample { at, .. } => *at,
         }
+    }
+
+    /// Pitches of a Note or the voiced tones of a Chord.
+    pub(crate) fn note_pitches(&self) -> impl Iterator<Item = u8> {
+        let (note, chord) = match self {
+            Self::Note { pitch, .. } => (Some(*pitch), None),
+            Self::Chord {
+                quality,
+                root,
+                inversion,
+                ..
+            } => (None, Some((*quality, *root, *inversion))),
+            _ => (None, None),
+        };
+        note.into_iter().chain(
+            chord
+                .into_iter()
+                .flat_map(|(quality, root, inversion)| quality.voiced_pitches(root, inversion))
+                .filter(|pitch| *pitch <= 127)
+                .map(|pitch| pitch as u8),
+        )
     }
 
     /// Returns the event's whole-line source site.
@@ -3077,6 +3394,7 @@ impl PatternEvent {
     pub const fn site(&self) -> &ValueSite {
         match self {
             Self::Note { site, .. } | Self::Hit { site, .. } => site,
+            Self::Chord { sites, .. } => &sites.site,
             Self::Sample { sites, .. } => &sites.site,
         }
     }
@@ -3381,7 +3699,7 @@ pub fn parse_pitch(value: &str) -> Result<u8, PitchError> {
     let octave: i16 = value[octave_start..]
         .parse()
         .map_err(|_| PitchError::Invalid(value.to_owned()))?;
-    let pitch = (octave + 1) * 12 + base + accidental;
+    let pitch = (i32::from(octave) + 1) * 12 + base + accidental;
     u8::try_from(pitch)
         .ok()
         .filter(|pitch| *pitch <= 127)

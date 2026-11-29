@@ -722,7 +722,8 @@ fn node_section(kind: NodeKind, domain: GraphDomain) -> PresentationSectionKind 
         | NodeKind::StereoMath
         | NodeKind::Shaper
         | NodeKind::ToAudio
-        | NodeKind::ToControl => PresentationSectionKind::SourceMixer,
+        | NodeKind::ToControl
+        | NodeKind::ToHertz => PresentationSectionKind::SourceMixer,
         NodeKind::Delay | NodeKind::Reverb | NodeKind::Saturation
             if domain == GraphDomain::Shared =>
         {
