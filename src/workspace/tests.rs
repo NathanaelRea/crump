@@ -2,13 +2,31 @@ use std::fs;
 
 use super::*;
 
+#[track_caller]
 pub(super) fn settle_background(workspace: &mut Workspace) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // A hang detector, not a performance budget: debug builds on shared CI runners can take
+    // several seconds per publication, so a tight deadline only produces flaky failures.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while workspace.background_work_pending() {
         workspace.poll_background_work();
         assert!(
             Instant::now() < deadline,
-            "background workspace work timed out"
+            "background workspace work timed out: worker_busy={} watch_probe={} candidate_reload={} \
+             history_reload={} candidate_verification={} history_verification={} \
+             active_prepare={} pending_mutation={} queued_mutations={} mutation_in_flight={} \
+             retire_pending={} status={:?}",
+            workspace.worker.busy(),
+            workspace.watch_probe_requested,
+            workspace.candidate_reload_requested,
+            workspace.history_reload_requested,
+            workspace.candidate_verification.is_some(),
+            workspace.history_verification.is_some(),
+            workspace.active_prepare_requested,
+            workspace.pending_mutation.is_some(),
+            workspace.queued_mutations.len(),
+            workspace.mutation_in_flight,
+            workspace.retire_queue.pending(),
+            workspace.status,
         );
         std::thread::yield_now();
     }

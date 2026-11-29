@@ -277,7 +277,7 @@ mod tests {
             "alpha",
             "nested/beta",
             "target/generated",
-            ".crump/history",
+            ".crump/objects",
             ".claude/worktrees/agent/examples/song",
         ] {
             let root = directory.path().join(relative);

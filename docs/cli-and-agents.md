@@ -237,7 +237,7 @@ Agent work is not silently elevated. A running workspace identifies a valid unpu
 
 ## Candidate and Active discipline
 
-The Project source and declared media files on the filesystem form the Candidate. Playback and rendering load exact Active snapshots from `.crump/history`, not current unchecked files. Sampler Instruments and graph sample/multisample/granular/spectral Nodes decode/resample only runtime-referenced preserved Active assets off the callback; inspection binds their immutable Project-rate frames to exact source hashes and the versioned conversion algorithm. Spectral Nodes additionally rebuild referenced-only immutable `crump-spectral-peaks-v1` analyses and expose cache identity, fixed geometry, peak bounds, transient-frame count, and payload bytes. Wavetable Nodes deterministically rebuild immutable mips from preserved exact mono bytes and authored frame metadata. Media Track playback is unsupported.
+The Project source and declared media files on the filesystem form the Candidate. Playback and rendering load the exact Active snapshot from the local SQLite and object store in `.crump/`. Set `CRUMP_HISTORY_DIR` to an absolute directory dedicated to the Project to override the store location. Sampler Instruments and graph sample/multisample/granular/spectral Nodes decode/resample only runtime-referenced preserved Active assets off the callback; inspection binds their immutable Project-rate frames to exact source hashes and the versioned conversion algorithm. Spectral Nodes additionally rebuild referenced-only immutable `crump-spectral-peaks-v1` analyses and expose cache identity, fixed geometry, peak bounds, transient-frame count, and payload bytes. Wavetable Nodes deterministically rebuild immutable mips from preserved exact mono bytes and authored frame metadata. Media Track playback is unsupported.
 
 A robust Agent loop is:
 
@@ -255,12 +255,17 @@ An invalid Candidate may coexist with a valid Active Revision. This is intention
 
 ```bash
 crump --project ./song --json history list
+crump --project ./song --json history commit-message
 crump --project ./song --json history show 000000000004
 crump --project ./song --json history diff 000000000004
 crump --project ./song --json history restore 000000000002 \
   --actor musician \
   --explanation "Return to the sparse arrangement"
 ```
+
+`history commit-message` drafts a Git subject and provenance bullets. Omit
+`--json` for plain text. JSON returns `data.message` as a string or null
+when the draft range is empty.
 
 Restore publishes the selected exact source-and-media snapshot as a new entry. It does not erase later work.
 

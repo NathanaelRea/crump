@@ -9,6 +9,7 @@ use std::{
 
 use crate::{
     dsl::parse_project,
+    history::history_directory,
     media::valid_asset_path,
     project::{PROJECT_FILE, ProjectBundle, import_display_path, instrument_library_dir},
 };
@@ -240,10 +241,10 @@ fn candidate_paths(root: &Path, bundle: &ProjectBundle) -> BTreeSet<PathBuf> {
 }
 
 fn history_paths(root: &Path) -> BTreeSet<PathBuf> {
-    BTreeSet::from([
-        root.join(".crump/state.json"),
-        root.join(".crump/history/committed"),
-    ])
+    let directory = history_directory(root);
+    // In rollback-journal mode every committed History change rewrites `history.db`, and
+    // opening or reading the store never touches it.
+    BTreeSet::from([directory.join("history.db")])
 }
 
 #[cfg(test)]
@@ -251,6 +252,56 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn reading_history_does_not_look_like_a_history_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::history::{ChangeOrigin, HistoryStore, Publication};
+
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join(PROJECT_FILE),
+            include_str!("../../tests/fixtures/production_mix.crump"),
+        )?;
+        let bundle = crate::project::load_project(directory.path())?;
+        HistoryStore::open(directory.path())?.publish(
+            &bundle,
+            Publication::new(ChangeOrigin::human("test"), "baseline", ""),
+        )?;
+        let watch = WatchSet::capture(history_paths(directory.path()));
+        // Every workspace History reload opens and reads the store. If merely opening or
+        // closing it registered as a change, each reload would trigger the next one forever.
+        let first = HistoryStore::open(directory.path())?;
+        first.list()?;
+        first.active_bundle()?;
+        assert!(
+            !watch.changed(),
+            "an open store changed the watched History files"
+        );
+        drop(first);
+        HistoryStore::open(directory.path())?.list()?;
+        assert!(
+            !watch.changed(),
+            "closing the store changed the watched History files"
+        );
+
+        fs::write(
+            directory.path().join(PROJECT_FILE),
+            format!(
+                "{}\n# edited\n",
+                include_str!("../../tests/fixtures/production_mix.crump")
+            ),
+        )?;
+        HistoryStore::open(directory.path())?.publish(
+            &crate::project::load_project(directory.path())?,
+            Publication::new(ChangeOrigin::human("test"), "edit", ""),
+        )?;
+        assert!(
+            watch.changed(),
+            "a publication must register as a History change"
+        );
+        Ok(())
+    }
 
     #[test]
     fn file_stamp_detects_same_length_replacement() -> Result<(), Box<dyn std::error::Error>> {

@@ -1,6 +1,6 @@
 # ADR 0009: Persistent Project History
 
-Status: Accepted
+Status: Accepted. Storage is superseded by [ADR 0033](0033-history-blob-and-sqlite-storage.md).
 Date: 2026-07-28
 
 Crump persists exact action-level Project History across close and reopen rather than delegating ordinary comparison and restoration to Git. Every entry is retained without automatic expiry or compaction.

@@ -163,12 +163,16 @@ struct UiState {
     history_dragging: bool,
     /// Differences between History versions by (from, to) entry ID, computed once.
     history_diffs: BTreeMap<(String, String), Vec<history_view::ValueChange>>,
+    /// Status line from an in-flight Git commit-message draft, drafted off the UI thread
+    /// because opening History waits for its lock and asks Git for HEAD.
+    commit_draft: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         Self {
             scrolled: BTreeMap::new(),
+            commit_draft: None,
             modal_input: None,
             modal_submit: false,
             modal_scroll: 0,
