@@ -4,7 +4,9 @@ use super::*;
 
 #[track_caller]
 pub(super) fn settle_background(workspace: &mut Workspace) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // A hang detector, not a performance budget: debug builds on shared CI runners can take
+    // several seconds per publication, so a tight deadline only produces flaky failures.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while workspace.background_work_pending() {
         workspace.poll_background_work();
         assert!(
