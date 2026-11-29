@@ -494,16 +494,15 @@ impl HistoryStore {
         }
         create_owned_directory(&metadata.join("objects"))?;
         let db_path = metadata.join("history.db");
-        for path in [
-            &db_path,
-            &metadata.join("history.db-wal"),
-            &metadata.join("history.db-shm"),
-        ] {
+        for path in [&db_path, &metadata.join("history.db-journal")] {
             ensure_storage_type(path, |kind| kind.is_file())?;
         }
         let db = Connection::open(db_path)?;
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
+            // Rollback journal, not WAL: the store is held under an exclusive lock, so WAL's
+            // concurrent readers buy nothing, and its `-wal` file appearing on every open and
+            // vanishing on every close would look like a History change to the workspace watcher.
+            "PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
         )?;
         let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
