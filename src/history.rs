@@ -332,8 +332,12 @@ fn git_transition(root: &Path, from: Option<&str>, to: Option<&str>) -> Option<G
         commits,
         truncated,
     };
-    // Unresolved ranges (commits not fetched yet, timeout) are retried next time.
-    if resolved && let Ok(mut cache) = cache.lock() {
+    // Unresolved ranges (commits not fetched yet, timeout) are retried next time, and so are
+    // shallow clones: `git log` stops silently at the shallow boundary, and a later deepen
+    // can reveal more of the same range.
+    let complete = resolved
+        && git(root, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("false");
+    if complete && let Ok(mut cache) = cache.lock() {
         cache.insert(key, transition.clone());
     }
     Some(transition)
@@ -514,9 +518,7 @@ impl HistoryStore {
                 )));
             }
         }
-        if metadata != default {
-            bind_override_store(&db, &root, &metadata)?;
-        }
+        bind_store(&db, &root, &metadata, metadata == default)?;
         if created {
             sync_directory(&metadata)?;
             if let Some(parent) = metadata.parent() {
@@ -1476,9 +1478,19 @@ fn snapshot_from_bundle(bundle: &ProjectBundle) -> SourceSnapshot {
     }
 }
 
-/// Binds an overridden store to one Project so a globally exported
-/// `CRUMP_HISTORY_DIR` can never mix two Projects' histories.
-fn bind_override_store(db: &Connection, root: &Path, metadata: &Path) -> Result<(), HistoryError> {
+/// Records which Project owns a store, so a `CRUMP_HISTORY_DIR` (even one exported globally,
+/// or pointed at another Project's `.crump/`) can never mix two Projects' histories.
+///
+/// A default store lives inside its Project, so its location proves ownership: opening it
+/// rebinds to the current root, which keeps moved or copied Projects working and revokes any
+/// override that pointed at it from elsewhere. An overridden store must already belong to
+/// this Project, or be brand new.
+fn bind_store(
+    db: &Connection,
+    root: &Path,
+    metadata: &Path,
+    default_location: bool,
+) -> Result<(), HistoryError> {
     let root_bytes = root.as_os_str().as_bytes();
     let bound: Option<Vec<u8>> = db
         .query_row(
@@ -1489,6 +1501,13 @@ fn bind_override_store(db: &Connection, root: &Path, metadata: &Path) -> Result<
         .optional()?;
     match bound {
         Some(bound) if bound == root_bytes => Ok(()),
+        Some(_) if default_location => {
+            db.execute(
+                "UPDATE store_binding SET project_root = ? WHERE singleton = 1",
+                [root_bytes],
+            )?;
+            Ok(())
+        }
         Some(bound) => Err(HistoryError::Corrupt(format!(
             "history store {} belongs to Project {}; point CRUMP_HISTORY_DIR at a separate directory for {}",
             metadata.display(),
@@ -1496,6 +1515,14 @@ fn bind_override_store(db: &Connection, root: &Path, metadata: &Path) -> Result<
             root.display()
         ))),
         None => {
+            let populated: bool =
+                db.query_row("SELECT EXISTS(SELECT 1 FROM entries)", [], |row| row.get(0))?;
+            if populated && !default_location {
+                return Err(HistoryError::Corrupt(format!(
+                    "history store {} has entries but no owning Project; it cannot be adopted through CRUMP_HISTORY_DIR",
+                    metadata.display()
+                )));
+            }
             db.execute(
                 "INSERT INTO store_binding(singleton, project_root) VALUES (1, ?)",
                 [root_bytes],
@@ -3090,6 +3117,38 @@ instrument shared "Shared" stock_drums {
         assert!(store.active_bundle().is_err());
         fs::remove_file(blob).unwrap();
         assert!(store.active_bundle().is_err());
+    }
+
+    #[test]
+    fn an_override_cannot_adopt_another_projects_default_store() {
+        let owner = tempdir().unwrap();
+        fs::write(owner.path().join(PROJECT_FILE), SOURCE).unwrap();
+        let owner_root = owner.path().canonicalize().unwrap();
+        let store = HistoryStore::open(&owner_root).unwrap();
+        store
+            .publish(
+                &load_project(&owner_root).unwrap(),
+                Publication::new(ChangeOrigin::human("test"), "baseline", ""),
+            )
+            .unwrap();
+        drop(store);
+
+        let intruder = tempdir().unwrap();
+        let intruder_root = intruder.path().canonicalize().unwrap();
+        let error = HistoryStore::open_at(intruder_root, owner_root.join(METADATA_DIR))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("belongs to Project"), "{error}");
+        // The owner still opens its own store normally.
+        assert_eq!(
+            HistoryStore::open(&owner_root)
+                .unwrap()
+                .list()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

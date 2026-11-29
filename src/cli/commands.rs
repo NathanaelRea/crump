@@ -3847,10 +3847,23 @@ fn validate_module_preview_output(project_root: &Path, output: &Path) -> Result<
         ));
     }
     let project_root = fs::canonicalize(project_root).ok();
+    // Resolve through the nearest existing ancestor: an output whose parent does not exist yet
+    // (the preview creates it) must still be checked against History and declared media.
     let output_parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .and_then(|parent| fs::canonicalize(parent).ok());
+        .and_then(|parent| {
+            parent.ancestors().find_map(|ancestor| {
+                let existing = if ancestor.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    ancestor
+                };
+                let resolved = fs::canonicalize(existing).ok()?;
+                let rest = parent.strip_prefix(ancestor).ok()?;
+                Some(resolved.join(rest))
+            })
+        });
     if project_root.as_ref().is_some_and(|root| {
         output_parent.as_ref().is_some_and(|parent| {
             let storage = crate::history::history_directory(root);
@@ -4148,4 +4161,26 @@ fn write_atomic_file(path: &Path, bytes: &[u8], replace: bool) -> Result<(), std
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+#[cfg(test)]
+mod preview_output_tests {
+    use super::*;
+
+    #[test]
+    fn preview_output_under_a_missing_history_subdirectory_is_protected() {
+        let project = tempfile::tempdir().expect("Project");
+        let root = fs::canonicalize(project.path()).expect("canonical root");
+        fs::create_dir_all(root.join(".crump")).expect("History directory");
+        for output in [
+            root.join(".crump/new-directory/preview.wav"),
+            root.join("media/new-directory/deeper/preview.wav"),
+        ] {
+            let failure = validate_module_preview_output(&root, &output)
+                .expect_err("protected location must be refused");
+            assert!(format!("{failure:?}").contains("protected_preview_output"));
+        }
+        validate_module_preview_output(&root, &root.join("previews/new/preview.wav"))
+            .expect("ordinary new directory is allowed");
+    }
 }
