@@ -548,6 +548,71 @@ pub(super) fn history(ui: &mut Ui, cx: &mut Cx<'_>) {
             scrub_rail(ui, cx, &items, selected, &mut pick);
             ui.add_space(10.0);
             transport(ui, cx, &items, item);
+            if let Some(status) = cx
+                .state
+                .commit_draft
+                .as_ref()
+                .and_then(|draft| draft.try_recv().ok())
+            {
+                cx.state.commit_draft = None;
+                cx.send(Action::SetStatus(status));
+            }
+            let drafting = cx.state.commit_draft.is_some();
+            let label = if drafting {
+                "Drafting Git commit message…"
+            } else {
+                "Copy Git commit message"
+            };
+            if ui
+                .add_enabled(!drafting, egui::Button::new(label))
+                .clicked()
+            {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let (root, ctx) = (app.root.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let status = match crate::history::HistoryStore::open(&root)
+                        .and_then(|store| store.commit_message())
+                    {
+                        Ok(Some(message)) => {
+                            ctx.copy_text(message);
+                            "Copied Git commit message".to_owned()
+                        }
+                        Ok(None) => "No publications in the commit draft range".to_owned(),
+                        Err(error) => format!("Could not draft Git commit message: {error}"),
+                    };
+                    let _ = sender.send(status);
+                    ctx.request_repaint();
+                });
+                cx.state.commit_draft = Some(receiver);
+            }
+            if let Some(transition) = &item.entry.git_transition {
+                let mut label = format!(
+                    "via git {} → {}",
+                    &transition.from[..7],
+                    &transition.to[..7]
+                );
+                if let Some(commit) = transition.commits.first() {
+                    label.push_str(&format!(" · {}: {}", commit.author, commit.subject));
+                    let more = transition.commits.len() - 1;
+                    if transition.truncated {
+                        label.push_str(&format!(" (+{more} or more)"));
+                    } else if more > 0 {
+                        label.push_str(&format!(" (+{more} more)"));
+                    }
+                }
+                let details = transition
+                    .commits
+                    .iter()
+                    .map(|commit| {
+                        format!(
+                            "{} · {}: {}",
+                            commit.short_sha, commit.author, commit.subject
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.label(label).on_hover_text(details);
+            }
             ui.add_space(12.0);
             // The rail and transport stay put; the version below scrolls.
             egui::ScrollArea::vertical()

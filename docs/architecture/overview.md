@@ -95,7 +95,7 @@ A structured operation resolves a durable domain ID, captures expected revision/
 
 ### History and Active publication
 
-`HistoryStore` serializes all mutation with one project-local file lock. Content-addressed source manifests reference immutable, verified media blobs under `.crump/history/assets/<sha256>` and can be reused by multiple action entries. Legacy sample-free schema-v1 snapshots omit the defaulted asset manifest and retain their exact revisions. Atomic Active state replacement is provisional until the final committed marker is durable. Startup recovery rolls back a state pointer without that marker, discards uncommitted metadata, and repairs interrupted source-and-media transactions to the complete pre- or post-commit state before returning a store.
+`HistoryStore` serializes mutation with one lock per store. Revision trees reference immutable, verified source and media objects under `.crump/objects/` by default. One SQLite transaction commits the tree, entry, and Active pointer. Startup recovery uses the committed Active entry and the pending journal to reconcile interrupted working-file transactions.
 
 ### Musical runtime
 

@@ -1147,7 +1147,7 @@ fn qualification_report_refuses_project_source_history_and_media_destinations() 
     for relative in [
         "project.crump",
         "transition-noise.crump",
-        ".crump/state.json",
+        ".crump/history.db",
         "texture.wav",
     ] {
         let path = root.path().join(relative);
@@ -1205,6 +1205,53 @@ fn agent_publication_requires_explanation_and_records_provenance() {
         entry["explanation"],
         "Added a restrained four-note motif for human review"
     );
+}
+
+#[test]
+fn history_override_is_used_for_publication_and_protected_from_output() {
+    let root = fixture_project();
+    let store = tempfile::tempdir().unwrap();
+    let run = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_crump"))
+            .arg("--project")
+            .arg(root.path())
+            .arg("--json")
+            .env("CRUMP_HISTORY_DIR", store.path())
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let published = run(&[
+        "publish",
+        "--origin",
+        "system",
+        "--actor",
+        "test",
+        "--summary",
+        "Initial",
+    ]);
+    assert!(published.status.success(), "{published:?}");
+    let database = store.path().join("history.db");
+    assert!(database.is_file());
+    assert!(!root.path().join(".crump").exists());
+    let render_output = store.path().join("render-bundle");
+    let render = run(&[
+        "render",
+        "--plan",
+        "--output",
+        render_output.to_str().unwrap(),
+    ]);
+    assert!(!render.status.success(), "{render:?}");
+    assert_eq!(response(&render)["error"]["code"], "unsafe_destination");
+    let rejected = run(&[
+        "qualify",
+        "--plan",
+        "--output",
+        database.to_str().unwrap(),
+        "--replace",
+    ]);
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    assert_eq!(response(&rejected)["error"]["code"], "unsafe_destination");
 }
 
 #[test]

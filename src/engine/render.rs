@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    history::history_directory,
     interrupt::Interrupt,
     model::{ChannelRef, RenderTailPolicy, TapPoint},
     project::{ProjectBundle, RevisionId},
@@ -1170,13 +1171,20 @@ fn validate_render_destination(
 ) -> Result<(), std::io::Error> {
     let root = fs::canonicalize(&bundle.root)?;
     let metadata = root.join(".crump");
+    let storage = history_directory(&root);
+    let storage = fs::canonicalize(&storage).unwrap_or(storage);
     let contains_project = root.starts_with(destination);
     let contains_source = bundle
         .sources
         .keys()
         .map(|path| root.join(path))
         .any(|path| path.starts_with(destination));
-    if contains_project || contains_source || destination.starts_with(&metadata) {
+    if contains_project
+        || contains_source
+        || destination.starts_with(&metadata)
+        || destination.starts_with(&storage)
+        || storage.starts_with(destination)
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(

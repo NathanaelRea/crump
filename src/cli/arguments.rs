@@ -375,6 +375,8 @@ fn parse_qualification_quantum(value: &str) -> Result<usize, String> {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum HistoryCommand {
+    /// Draft a Git commit message from local publications.
+    CommitMessage,
     /// List all committed entries in sequence order.
     List,
     /// Show one entry and its exact parent diff.
