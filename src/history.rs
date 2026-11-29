@@ -452,6 +452,9 @@ impl HistoryStore {
                 )));
             }
         }
+        // Directory fsyncs are only needed when this open creates storage; ordinary
+        // reopens (every workspace History reload) stay free of synchronous I/O.
+        let created = !metadata.join("history.db").exists();
         create_owned_directory(&metadata)?;
         let lock_path = metadata.join("lock");
         let lock = OpenOptions::new()
@@ -515,9 +518,11 @@ impl HistoryStore {
         if metadata != default {
             bind_override_store(&db, &root, &metadata)?;
         }
-        sync_directory(&metadata)?;
-        if let Some(parent) = metadata.parent() {
-            sync_directory(parent)?;
+        if created {
+            sync_directory(&metadata)?;
+            if let Some(parent) = metadata.parent() {
+                sync_directory(parent)?;
+            }
         }
         let store = Self {
             root,
@@ -1097,13 +1102,11 @@ impl HistoryStore {
             )));
         }
         let path = object_path(&self.metadata, sha256)?;
-        let parent = path.parent().expect("object fan-out directory");
-        create_owned_directory(parent)?;
-        sync_directory(&self.metadata.join("objects"))?;
         match fs::symlink_metadata(&path) {
+            // Objects are immutable: an existing one is only length-checked here, and its
+            // exact bytes are verified whenever an operation consumes the snapshot.
             Ok(metadata) if metadata.file_type().is_file() => {
-                let existing = read_regular_file(&path)?;
-                if existing.len() as u64 != byte_len || hash_bytes(&existing) != sha256 {
+                if metadata.len() != byte_len {
                     return Err(HistoryError::Corrupt(format!(
                         "history object {sha256} is corrupt"
                     )));
@@ -1115,6 +1118,11 @@ impl HistoryStore {
                 )));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let parent = path.parent().expect("object fan-out directory");
+                if !parent.exists() {
+                    create_owned_directory(parent)?;
+                    sync_directory(&self.metadata.join("objects"))?;
+                }
                 write_atomic(&path, bytes)?;
             }
             Err(source) => return Err(HistoryError::Io { path, source }),
