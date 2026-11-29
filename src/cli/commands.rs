@@ -3847,23 +3847,13 @@ fn validate_module_preview_output(project_root: &Path, output: &Path) -> Result<
         ));
     }
     let project_root = fs::canonicalize(project_root).ok();
-    // Resolve through the nearest existing ancestor: an output whose parent does not exist yet
-    // (the preview creates it) must still be checked against History and declared media.
-    let output_parent = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .and_then(|parent| {
-            parent.ancestors().find_map(|ancestor| {
-                let existing = if ancestor.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    ancestor
-                };
-                let resolved = fs::canonicalize(existing).ok()?;
-                let rest = parent.strip_prefix(ancestor).ok()?;
-                Some(resolved.join(rest))
-            })
-        });
+    // Resolved through the nearest existing ancestor, so an output whose directory does not
+    // exist yet (the preview creates it) is still checked against History and declared media.
+    let resolved_output = resolved_output_file(output).ok();
+    let output_parent = resolved_output
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
     if project_root.as_ref().is_some_and(|root| {
         output_parent.as_ref().is_some_and(|parent| {
             let storage = crate::history::history_directory(root);
@@ -3872,6 +3862,7 @@ fn validate_module_preview_output(project_root: &Path, output: &Path) -> Result<
                 || parent.starts_with(root.join("media"))
                 || parent.starts_with(storage)
         }) || output == root.join(crate::project::PROJECT_FILE)
+            || resolved_output.as_deref() == Some(&root.join(crate::project::PROJECT_FILE))
     }) {
         return Err(Failure::blocked(
             "module.preview",
