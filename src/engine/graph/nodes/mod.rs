@@ -1340,6 +1340,15 @@ impl NodeProgram {
                     }
                 };
                 NodeProgramKind::Envelope(EnvelopeConfig {
+                    delay: resolve_duration(
+                        node,
+                        "delay",
+                        0.0,
+                        parameters,
+                        instrument_id,
+                        controls,
+                        context,
+                    )?,
                     attack: resolve_duration(
                         node,
                         "attack",

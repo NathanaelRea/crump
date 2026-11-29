@@ -350,6 +350,7 @@ impl NodeKind {
                     outputs: &[output("control", Unipolar)],
                     settings: &[
                         setting("mode", Text(&["adsr", "ahdsr"])),
+                        bounded("delay", Duration, 0.0, 8.0),
                         bounded("attack", Duration, 0.0, 8.0),
                         bounded("hold", Duration, 0.0, 8.0),
                         bounded("decay", Duration, 0.0, 8.0),

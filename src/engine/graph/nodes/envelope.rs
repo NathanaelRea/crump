@@ -10,6 +10,7 @@ pub(super) enum EnvelopeRetrigger {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EnvelopeConfig {
+    pub(super) delay: Scalar,
     pub(super) attack: Scalar,
     pub(super) hold: Scalar,
     pub(super) decay: Scalar,
@@ -25,6 +26,7 @@ pub(super) struct EnvelopeConfig {
 enum EnvelopeStage {
     #[default]
     Idle,
+    Delay,
     Attack,
     Hold,
     Decay,
@@ -40,7 +42,7 @@ pub(super) struct EnvelopeState {
     release_step: f64,
     segment_origin: f64,
     segment_position: f64,
-    hold_frames_remaining: u64,
+    stage_frames_remaining: u64,
     note_retrigger_pending: bool,
 }
 
@@ -54,6 +56,7 @@ impl EnvelopeState {
     pub(super) fn process(
         &mut self,
         gate: bool,
+        delay: f64,
         attack: f64,
         hold: f64,
         decay: f64,
@@ -65,32 +68,40 @@ impl EnvelopeState {
         retrigger: EnvelopeRetrigger,
         sample_rate: f64,
     ) -> f64 {
-        if std::mem::take(&mut self.note_retrigger_pending)
-            && gate
-            && retrigger == EnvelopeRetrigger::Always
-        {
-            self.level = 0.0;
-            self.stage = EnvelopeStage::Attack;
-            self.segment_origin = 0.0;
-            self.segment_position = 0.0;
-            self.hold_frames_remaining = 0;
-        }
-        if gate && !self.last_gate {
-            if retrigger == EnvelopeRetrigger::Always {
-                self.level = 0.0;
-            }
-            self.stage = EnvelopeStage::Attack;
+        let note_retrigger = std::mem::take(&mut self.note_retrigger_pending);
+        if gate && (!self.last_gate || note_retrigger && retrigger == EnvelopeRetrigger::Always) {
+            self.stage_frames_remaining =
+                if retrigger == EnvelopeRetrigger::Always || self.stage == EnvelopeStage::Idle {
+                    self.level = 0.0;
+                    (delay * sample_rate).round() as u64
+                } else {
+                    0
+                };
+            self.stage = if self.stage_frames_remaining == 0 {
+                EnvelopeStage::Attack
+            } else {
+                EnvelopeStage::Delay
+            };
             self.segment_origin = self.level;
             self.segment_position = 0.0;
         } else if !gate && self.last_gate && self.stage != EnvelopeStage::Idle {
-            self.stage = EnvelopeStage::Release;
-            self.release_step = self.level / (release * sample_rate).max(1.0);
-            self.segment_origin = self.level;
-            self.segment_position = 0.0;
+            if self.stage == EnvelopeStage::Delay {
+                self.stage = EnvelopeStage::Idle;
+            } else {
+                self.stage = EnvelopeStage::Release;
+                self.release_step = self.level / (release * sample_rate).max(1.0);
+                self.segment_origin = self.level;
+                self.segment_position = 0.0;
+            }
         }
         self.last_gate = gate;
+        // A gate falling on the first attack frame still cancels the silent onset.
+        if self.stage == EnvelopeStage::Delay && self.stage_frames_remaining == 0 {
+            self.stage = EnvelopeStage::Attack;
+        }
         match self.stage {
             EnvelopeStage::Idle => self.level = 0.0,
+            EnvelopeStage::Delay => self.stage_frames_remaining -= 1,
             EnvelopeStage::Attack => {
                 if attack_curve == 0.0 {
                     self.level += 1.0 / (attack * sample_rate).max(1.0);
@@ -102,9 +113,9 @@ impl EnvelopeState {
                 }
                 if self.level >= 1.0 || self.segment_position >= 1.0 {
                     self.level = 1.0;
-                    self.hold_frames_remaining =
+                    self.stage_frames_remaining =
                         (hold.max(0.0) * sample_rate).round().max(0.0) as u64;
-                    if self.hold_frames_remaining == 0 {
+                    if self.stage_frames_remaining == 0 {
                         self.enter_decay();
                     } else {
                         self.stage = EnvelopeStage::Hold;
@@ -113,8 +124,8 @@ impl EnvelopeState {
             }
             EnvelopeStage::Hold => {
                 self.level = 1.0;
-                self.hold_frames_remaining = self.hold_frames_remaining.saturating_sub(1);
-                if self.hold_frames_remaining == 0 {
+                self.stage_frames_remaining = self.stage_frames_remaining.saturating_sub(1);
+                if self.stage_frames_remaining == 0 {
                     self.enter_decay();
                 }
             }
@@ -171,6 +182,7 @@ impl EnvelopeConfig {
     ) -> f32 {
         state.process(
             gate >= 0.5,
+            self.delay.value(controls).max(0.0),
             self.attack.value(controls).max(0.0),
             self.hold.value(controls).max(0.0),
             self.decay.value(controls).max(0.0),
@@ -194,6 +206,76 @@ fn curve(position: f64, amount: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::control::ControlIndex;
+
+    fn delayed_envelope(retrigger: EnvelopeRetrigger) -> EnvelopeConfig {
+        EnvelopeConfig {
+            delay: Scalar::controlled(0.5, ControlIndex(0)),
+            attack: Scalar::constant(1.0),
+            hold: Scalar::constant(0.0),
+            decay: Scalar::constant(0.0),
+            sustain: Scalar::constant(1.0),
+            release: Scalar::constant(1.0),
+            attack_curve: Scalar::constant(0.0),
+            decay_curve: Scalar::constant(0.0),
+            release_curve: Scalar::constant(0.5),
+            retrigger,
+        }
+    }
+
+    #[test]
+    fn onset_delay_latches_and_attack_starts_on_the_next_frame() {
+        let config = delayed_envelope(EnvelopeRetrigger::Legato);
+        let mut state = EnvelopeState::default();
+        // 0.625 seconds rounds to three frames at this sample rate.
+        assert_eq!(config.process(&mut state, 1.0, &[0.625], 4.0), 0.0);
+        assert_eq!(config.process(&mut state, 1.0, &[0.0], 4.0), 0.0);
+        assert_eq!(config.process(&mut state, 1.0, &[1.0], 4.0), 0.0);
+        assert_eq!(config.process(&mut state, 1.0, &[1.0], 4.0), 0.25);
+        assert_eq!(config.process(&mut state, 1.0, &[1.0], 4.0), 0.5);
+    }
+
+    #[test]
+    fn gate_off_before_attack_cancels_the_delayed_envelope() {
+        let config = delayed_envelope(EnvelopeRetrigger::Legato);
+        for gate_frames in 1..=2 {
+            let mut state = EnvelopeState::default();
+            for _ in 0..gate_frames {
+                assert_eq!(config.process(&mut state, 1.0, &[], 4.0), 0.0);
+                assert!(!state.idle());
+            }
+            assert_eq!(config.process(&mut state, 0.0, &[], 4.0), 0.0);
+            assert!(state.idle());
+            assert_eq!(config.process(&mut state, 1.0, &[], 4.0), 0.0);
+            assert_eq!(config.process(&mut state, 1.0, &[], 4.0), 0.0);
+            assert_eq!(config.process(&mut state, 1.0, &[], 4.0), 0.25);
+        }
+    }
+
+    #[test]
+    fn legato_overlap_keeps_the_current_stage_without_restarting_delay() {
+        let config = delayed_envelope(EnvelopeRetrigger::Legato);
+        let mut state = EnvelopeState::default();
+        assert_eq!(config.process(&mut state, 1.0, &[], 4.0), 0.0);
+        state.note_retrigger();
+        assert_eq!(config.process(&mut state, 1.0, &[], 4.0), 0.0);
+        assert_eq!(config.process(&mut state, 1.0, &[], 4.0), 0.25);
+        state.note_retrigger();
+        assert_eq!(config.process(&mut state, 1.0, &[], 4.0), 0.5);
+        let released = config.process(&mut state, 0.0, &[], 4.0);
+        assert!(config.process(&mut state, 1.0, &[], 4.0) > released);
+    }
+
+    #[test]
+    fn always_retrigger_restarts_delay_with_the_current_duration() {
+        let config = delayed_envelope(EnvelopeRetrigger::Always);
+        let mut state = EnvelopeState::default();
+        assert_eq!(config.process(&mut state, 1.0, &[0.0], 4.0), 0.25);
+        state.note_retrigger();
+        assert_eq!(config.process(&mut state, 1.0, &[0.5], 4.0), 0.0);
+        assert_eq!(config.process(&mut state, 1.0, &[0.0], 4.0), 0.0);
+        assert_eq!(config.process(&mut state, 1.0, &[0.0], 4.0), 0.25);
+    }
 
     #[test]
     fn ahdsr_hold_curves_and_zero_duration_boundaries_are_exact() {
@@ -202,6 +284,7 @@ mod tests {
             .map(|_| {
                 state.process(
                     true,
+                    0.0,
                     0.0,
                     2.0,
                     2.0,
@@ -220,6 +303,7 @@ mod tests {
         let mut curved = EnvelopeState::default();
         let fast = curved.process(
             true,
+            0.0,
             4.0,
             0.0,
             1.0,
@@ -241,6 +325,7 @@ mod tests {
         for state in [&mut always, &mut legato] {
             let _ = state.process(
                 true,
+                0.0,
                 4.0,
                 0.0,
                 1.0,
@@ -254,6 +339,7 @@ mod tests {
             );
             let _ = state.process(
                 false,
+                0.0,
                 4.0,
                 0.0,
                 1.0,
@@ -268,6 +354,7 @@ mod tests {
         }
         let restarted = always.process(
             true,
+            0.0,
             4.0,
             0.0,
             1.0,
@@ -281,6 +368,7 @@ mod tests {
         );
         let retained = legato.process(
             true,
+            0.0,
             4.0,
             0.0,
             1.0,
@@ -307,6 +395,7 @@ mod tests {
                     0.0,
                     0.0,
                     0.0,
+                    0.0,
                     1.0,
                     1.0,
                     0.0,
@@ -321,6 +410,7 @@ mod tests {
         }
         let restarted = always.process(
             true,
+            0.0,
             1.0,
             0.0,
             0.0,
@@ -334,6 +424,7 @@ mod tests {
         );
         let retained = legato.process(
             true,
+            0.0,
             1.0,
             0.0,
             0.0,

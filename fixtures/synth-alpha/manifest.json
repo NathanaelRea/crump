@@ -276,8 +276,8 @@
       "control_targets": 23,
       "work_units_per_frame": 28696,
       "publication_transition_work_units_per_frame": 57458,
-      "runtime_bytes": 1741488,
-      "publication_peak_bytes": 3482976,
+      "runtime_bytes": 1741784,
+      "publication_peak_bytes": 3483568,
       "admitted": true,
       "feature_domain": "pipewire-enabled production build"
     }
@@ -300,8 +300,8 @@
       "control_targets": 4,
       "work_units_per_frame": 30794,
       "publication_transition_work_units_per_frame": 61616,
-      "runtime_bytes": 849591,
-      "publication_peak_bytes": 1699182,
+      "runtime_bytes": 849639,
+      "publication_peak_bytes": 1699278,
       "admitted": true,
       "feature_domain": "pipewire-enabled production build"
     }
