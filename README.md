@@ -55,4 +55,4 @@ Crump is developed in the open but does not accept external pull requests. MIT l
 
 To hear every example instrument without opening a Project, use the [instrument player](tools/instrument_player/README.md). It runs in the browser, and you can play it from the computer keyboard, the mouse or a MIDI controller.
 
-![Instrument player showing the Acid Line synth bass and its keyboard](assets/screenshots/instrument-player.png)
+![Instrument player in the Orchestra list, playing G4 on the cello with its live spectrum](assets/screenshots/instrument-player.png)
