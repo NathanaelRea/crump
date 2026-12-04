@@ -50,3 +50,9 @@ $ crump publish --summary "Darker bass" && crump render --output render/master
 - [History and rendering](docs/history-and-rendering.md) · [Cookbook](docs/cookbook/README.md) · [All docs](docs/README.md)
 
 Crump is developed in the open but does not accept external pull requests. MIT licensed; see [LICENSE](LICENSE).
+
+## Instrument player
+
+To hear every example instrument without opening a Project, use the [instrument player](tools/instrument_player/README.md). It runs in the browser, and you can play it from the computer keyboard, the mouse or a MIDI controller.
+
+![Instrument player showing the Acid Line synth bass and its keyboard](assets/screenshots/instrument-player.png)
